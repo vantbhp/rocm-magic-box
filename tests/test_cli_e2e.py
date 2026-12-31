@@ -22,7 +22,7 @@ runner = CliRunner()
 def test_cli_help_lists_all_subcommands() -> None:
     result = runner.invoke(app, ["--help"])
     assert result.exit_code == 0, result.output
-    for cmd in ("plan", "emit", "audit-isa", "check-fallback", "doctor"):
+    for cmd in ("plan", "emit", "audit-isa", "check-fallback", "doctor", "export-mesh"):
         assert cmd in result.output
 
 

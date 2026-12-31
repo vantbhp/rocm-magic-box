@@ -1,10 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Idempotent SGLang patch registry, 4-stage fail-safe wrapper, and HIP Graph capture guard."""
+"""Idempotent SGLang patch registry, fail-closed target verifier, 4-stage wrapper, and HIP Graph guard."""
 
 from __future__ import annotations
 
 import functools
+import hashlib
 import importlib
+import importlib.metadata
+import inspect
+import re
 import threading
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
@@ -17,9 +21,49 @@ SUPPORTED_PATCH_ARCHES: frozenset[str] = frozenset(
     {GfxArch.GFX942.value, GfxArch.GFX950.value}
 )
 
+_VER_NUM_RE = re.compile(r"\d+")
+
 
 class HipGraphGuardError(RuntimeError):
     """Raised when a patched kernel invocation violates HIP Graph capture safety invariants."""
+
+
+def _parse_version_tuple(raw: str) -> tuple[int, ...]:
+    """Parse numeric release components from a PEP 440 / semver string for deterministic comparison."""
+    nums = [int(tok) for tok in _VER_NUM_RE.findall(raw)]
+    if not nums:
+        raise ValueError(f"Unparseable version string: {raw!r}")
+    return tuple(nums)
+
+
+def _version_in_range(
+    installed: str,
+    *,
+    min_version: str | None,
+    max_version: str | None,
+) -> bool:
+    """Return True iff `installed` satisfies inclusive [min_version, max_version] bounds."""
+    try:
+        cur = _parse_version_tuple(installed)
+        if min_version is not None:
+            lo = _parse_version_tuple(min_version)
+            max_len = max(len(cur), len(lo))
+            if cur + (0,) * (max_len - len(cur)) < lo + (0,) * (max_len - len(lo)):
+                return False
+        if max_version is not None:
+            hi = _parse_version_tuple(max_version)
+            max_len = max(len(cur), len(hi))
+            if cur + (0,) * (max_len - len(cur)) > hi + (0,) * (max_len - len(hi)):
+                return False
+    except ValueError:
+        return False
+    return True
+
+
+def compute_callable_sha256(fn: Callable[..., Any]) -> str:
+    """Compute a deterministic SHA-256 digest of a callable's source code for fail-closed pinning."""
+    source = inspect.getsource(fn)
+    return hashlib.sha256(source.encode("utf-8")).hexdigest()
 
 
 class HipGraphGuard:
@@ -173,7 +217,11 @@ class PatchTelemetry:
 
 @dataclass(frozen=True)
 class PatchSpec:
-    """Declarative specification binding a patched kernel to a target module attribute."""
+    """Declarative specification binding a patched kernel to a target module attribute.
+
+    Fail-closed target verification options (`expected_package`, `min_version`, `max_version`,
+    `expected_params`, `target_sha256`) prevent silently monkey-patching drifted upstream APIs.
+    """
 
     name: str
     target_module: str | object
@@ -186,6 +234,11 @@ class PatchSpec:
     precondition_check: Callable[..., bool] | None = None
     hip_graph_guard: HipGraphGuard | None = None
     guard_context_extractor: Callable[..., dict[str, Any]] | None = None
+    expected_package: str | None = None
+    min_version: str | None = None
+    max_version: str | None = None
+    expected_params: tuple[str, ...] | None = None
+    target_sha256: str | None = None
 
 
 @dataclass
@@ -207,7 +260,10 @@ class _ConfigCell:
     config: PatchConfig
 
 
-def _resolve_target(target_module: str | object, target_attr: str) -> tuple[object, Callable[..., Any]] | None:
+def _resolve_target(
+    target_module: str | object,
+    target_attr: str,
+) -> tuple[object, Callable[..., Any]] | None:
     """Resolve (target_object, original_callable) without crashing if module/attr is absent."""
     if isinstance(target_module, str):
         try:
@@ -221,6 +277,39 @@ def _resolve_target(target_module: str | object, target_attr: str) -> tuple[obje
     if not callable(attr):
         return None
     return (target_obj, attr)
+
+
+def _verify_target_constraints(spec: PatchSpec, target_fn: Callable[..., Any]) -> str | None:
+    """Run fail-closed version, signature, and SHA-256 checks; return failure status or None."""
+    if spec.expected_package is not None:
+        try:
+            installed_ver = importlib.metadata.version(spec.expected_package)
+        except importlib.metadata.PackageNotFoundError:
+            return "version_mismatch"
+        if not _version_in_range(
+            installed_ver,
+            min_version=spec.min_version,
+            max_version=spec.max_version,
+        ):
+            return "version_mismatch"
+
+    if spec.expected_params is not None:
+        try:
+            sig = inspect.signature(target_fn)
+        except (TypeError, ValueError):
+            return "signature_mismatch"
+        if any(param not in sig.parameters for param in spec.expected_params):
+            return "signature_mismatch"
+
+    if spec.target_sha256 is not None:
+        try:
+            actual_sha = compute_callable_sha256(target_fn)
+        except (OSError, TypeError):
+            return "checksum_mismatch"
+        if actual_sha.lower() != spec.target_sha256.strip().lower():
+            return "checksum_mismatch"
+
+    return None
 
 
 class PatchRegistry:
@@ -312,7 +401,7 @@ class PatchRegistry:
         return _wrapper
 
     def apply(self, env: Mapping[str, str] | None = None) -> list[PatchHandle]:
-        """Apply all registered patches idempotently using environment kill-switch flags."""
+        """Apply all registered patches idempotently with fail-closed target verification."""
         config = PatchConfig.from_env(env)
         results: list[PatchHandle] = []
 
@@ -349,10 +438,39 @@ class PatchRegistry:
                     continue
 
                 target_obj, current_fn = resolved
-                # Prevent double-wrapping even if another handle wrapped the same target attr.
+                # Prevent double-wrapping even if another handle/registry wrapped the same attr,
+                # and reconcile handle active/target/original/wrapped state cleanly for revert().
                 if getattr(current_fn, "_rocm_box_patch_name", None) == name:
-                    existing.status = desired_status
-                    results.append(existing)
+                    orig_fn = getattr(current_fn, "__wrapped__", None)
+                    reconciled = PatchHandle(
+                        name=name,
+                        target_object=target_obj,
+                        target_attr=spec.target_attr,
+                        original_fn=orig_fn if callable(orig_fn) else existing.original_fn,
+                        wrapped_fn=current_fn,
+                        active=True,
+                        status=desired_status,
+                        telemetry=telemetry,
+                    )
+                    self._handles[name] = reconciled
+                    results.append(reconciled)
+                    continue
+
+                # Fail-closed verification: package version, callable signature, and source SHA-256
+                failure_status = _verify_target_constraints(spec, current_fn)
+                if failure_status is not None:
+                    handle = PatchHandle(
+                        name=name,
+                        target_object=target_obj,
+                        target_attr=spec.target_attr,
+                        original_fn=current_fn,
+                        wrapped_fn=None,
+                        active=False,
+                        status=failure_status,
+                        telemetry=telemetry,
+                    )
+                    self._handles[name] = handle
+                    results.append(handle)
                     continue
 
                 wrapped_fn = self._build_failsafe_wrapper(spec, current_fn, telemetry)

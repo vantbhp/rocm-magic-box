@@ -45,8 +45,17 @@ TEXT_EXTENSIONS: frozenset[str] = frozenset(
     }
 )
 
-SCAN_DIRS_PLACEHOLDERS: tuple[str, ...] = ("src", "tests", "scripts", "kernels", "presets", "docs")
-SCAN_FILES_PLACEHOLDERS: tuple[str, ...] = ("README.md",)
+SCAN_DIRS_PLACEHOLDERS: tuple[str, ...] = (
+    "src",
+    "tests",
+    "scripts",
+    "kernels",
+    "configs",
+    "docker",
+    ".github",
+    "docs",
+)
+SCAN_FILES_PLACEHOLDERS: tuple[str, ...] = ("README.md", "CHANGELOG.md", "pyproject.toml")
 
 SCAN_DIRS_ALL_TEXT: tuple[str, ...] = (
     "src",
@@ -54,10 +63,16 @@ SCAN_DIRS_ALL_TEXT: tuple[str, ...] = (
     "scripts",
     "kernels",
     "configs",
-    "presets",
+    "docker",
+    ".github",
     "docs",
 )
-SCAN_FILES_ALL_TEXT: tuple[str, ...] = ("README.md",)
+SCAN_FILES_ALL_TEXT: tuple[str, ...] = (
+    "README.md",
+    "CHANGELOG.md",
+    "pyproject.toml",
+    ".gitleaks.toml",
+)
 
 # Build forbidden tokens dynamically so this file stays clean under self-scan.
 _TOK_TODO = "TO" + "DO"

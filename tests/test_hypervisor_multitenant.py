@@ -33,7 +33,7 @@ from rocm_box.planner.schema import (
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-PRESETS_DIR = REPO_ROOT / "presets"
+PRESETS_DIR = REPO_ROOT / "configs" / "stacks"
 RUNNER = CliRunner()
 
 
@@ -264,6 +264,7 @@ def test_emitter_generates_valid_cpx_amd_smi_and_multitenant_compose(tmp_path: P
     assert {
         "plan.json",
         "00_partition_amd_smi.sh",
+        "99_rollback_partition_spx.sh",
         "docker-compose.yml",
         "launch_vm_llm_mxfp4.sh",
         "launch_vm_embed_bf16.sh",
@@ -273,6 +274,7 @@ def test_emitter_generates_valid_cpx_amd_smi_and_multitenant_compose(tmp_path: P
     # Validate bash syntax of all emitted scripts
     for script_name in (
         "00_partition_amd_smi.sh",
+        "99_rollback_partition_spx.sh",
         "launch_vm_llm_mxfp4.sh",
         "launch_vm_embed_bf16.sh",
         "launch_vm_guard_fp8.sh",
@@ -299,19 +301,22 @@ def test_emitter_generates_valid_cpx_amd_smi_and_multitenant_compose(tmp_path: P
     assert set(services.keys()) == {"vm_llm_mxfp4", "vm_embed_bf16", "vm_guard_fp8"}
 
     # Hard isolation maps each container's mounted renderD slices cleanly to 0..N-1
+    assert services["vm_llm_mxfp4"]["ipc"] == "private"
+    assert services["vm_llm_mxfp4"]["shm_size"] == "16g"
+    assert "IPC_LOCK" in services["vm_llm_mxfp4"]["cap_add"]
     assert services["vm_llm_mxfp4"]["environment"]["ROCR_VISIBLE_DEVICES"] == "0,1,2,3"
     assert services["vm_llm_mxfp4"]["environment"]["ROCM_BOX_QUANTIZATION"] == "mxfp4"
-    assert services["vm_llm_mxfp4"]["ports"] == ["30000:30000"]
+    assert services["vm_llm_mxfp4"]["ports"] == ["${ROCM_BOX_BIND_HOST:-127.0.0.1}:30000:30000"]
     assert len(services["vm_llm_mxfp4"]["devices"]) == 5  # /dev/kfd + 4 renderD slices
 
     assert services["vm_embed_bf16"]["environment"]["ROCR_VISIBLE_DEVICES"] == "0"
     assert services["vm_embed_bf16"]["environment"]["ROCM_BOX_QUANTIZATION"] == "bf16"
-    assert services["vm_embed_bf16"]["ports"] == ["30001:30001"]
+    assert services["vm_embed_bf16"]["ports"] == ["${ROCM_BOX_BIND_HOST:-127.0.0.1}:30001:30001"]
     assert len(services["vm_embed_bf16"]["devices"]) == 2  # /dev/kfd + 1 renderD slice
 
     assert services["vm_guard_fp8"]["environment"]["ROCR_VISIBLE_DEVICES"] == "0"
     assert services["vm_guard_fp8"]["environment"]["ROCM_BOX_QUANTIZATION"] == "fp8_ocp"
-    assert services["vm_guard_fp8"]["ports"] == ["30002:30002"]
+    assert services["vm_guard_fp8"]["ports"] == ["${ROCM_BOX_BIND_HOST:-127.0.0.1}:30002:30002"]
 
     # Soft isolation keeps distinct logical device indices across containers
     soft_cfg = cfg.model_copy(update={"isolation_mode": IsolationMode.SOFT})

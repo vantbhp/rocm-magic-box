@@ -30,6 +30,7 @@ from rocm_box.patch.registry import (
     PatchSpec,
     PatchTelemetry,
     PatchTelemetrySnapshot,
+    compute_callable_sha256,
 )
 
 
@@ -67,6 +68,7 @@ __all__ = [
     "PatchTelemetrySnapshot",
     "build_engram_patch_spec",
     "build_glm_loop_patch_spec",
+    "compute_callable_sha256",
     "create_default_registry",
     "engram_hbm_gather_patched",
     "glm_loop_fused_pass_patched",

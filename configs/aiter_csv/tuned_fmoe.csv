@@ -63,3 +63,11 @@ token_num,E,topk,inter_dim,model_dim,dtype,kernel_name
 32,256,8,512,6144,mxfp4,fmoe_bf16_pertokenMXfp4_g1u1_vs_silu_1tg_ps_32x128
 64,256,8,512,6144,mxfp4,fmoe_bf16_pertokenMXfp4_g1u1_vs_silu_1tg_ps_64x128
 128,256,8,512,6144,mxfp4,fmoe_bf16_pertokenMXfp4_g1u1_vs_silu_1tg_ps_64x128
+1,128,4,2880,2880,mxfp4,fmoe_bf16_pertokenMXfp4_g1u1_vs_silu_1tg_ps_32x128
+2,128,4,2880,2880,mxfp4,fmoe_bf16_pertokenMXfp4_g1u1_vs_silu_1tg_ps_32x128
+4,128,4,2880,2880,mxfp4,fmoe_bf16_pertokenMXfp4_g1u1_vs_silu_1tg_ps_32x128
+8,128,4,2880,2880,mxfp4,fmoe_bf16_pertokenMXfp4_g1u1_vs_silu_1tg_ps_32x128
+16,128,4,2880,2880,mxfp4,fmoe_bf16_pertokenMXfp4_g1u1_vs_silu_1tg_ps_32x128
+32,128,4,2880,2880,mxfp4,fmoe_bf16_pertokenMXfp4_g1u1_vs_silu_1tg_ps_32x128
+64,128,4,2880,2880,mxfp4,fmoe_bf16_pertokenMXfp4_g1u1_vs_silu_1tg_ps_64x128
+128,128,4,2880,2880,mxfp4,fmoe_bf16_pertokenMXfp4_g1u1_vs_silu_1tg_ps_64x128

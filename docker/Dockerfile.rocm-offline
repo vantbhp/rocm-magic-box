@@ -3,9 +3,12 @@
 # Offline ROCm 7.2.4 cross-compilation & Gate-1 verification image.
 # Requires ZERO physical GPU and ZERO /dev/kfd at build time or runtime.
 
-FROM public.ecr.aws/ubuntu/ubuntu:24.04
+FROM public.ecr.aws/ubuntu/ubuntu:24.04@sha256:86e3eba23a12ea0a8ca5bb5bd5031eee819f29989902554c324cfc57bf2b3f5c
 
+ARG TARGETARCH
 ARG ROCM_VERSION=7.2.4
+ARG ROCM_GPG_SHA256=2de99e2354646a90d9903e2a669fc4e36b02c1bbff7075c481e12d7edab2c88b
+ARG ROCM_GPG_FPR=CA8BB4727A47B4D09B4EE8969386B48A1A693C5C
 
 ENV DEBIAN_FRONTEND=noninteractive \
     ROCM_PATH=/opt/rocm \
@@ -15,7 +18,13 @@ ENV DEBIAN_FRONTEND=noninteractive \
     VIRTUAL_ENV=/opt/venv \
     PATH=/opt/venv/bin:/opt/rocm/bin:/opt/rocm/lib/llvm/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
-# 1. Minimal OS dependencies + ROCm 7.2.4 APT repository + minimal offline compiler packages
+# 0. Guard target architecture explicitly (AMD ROCm apt repository ships amd64 packages only)
+RUN if [ "${TARGETARCH:-amd64}" != "amd64" ]; then \
+        echo "ERROR: rocm-magic-box Gate-1 offline image requires linux/amd64 (got TARGETARCH=${TARGETARCH})." >&2; \
+        exit 1; \
+    fi
+
+# 1. Minimal OS dependencies + cryptographically verified ROCm 7.2.4 APT repository + offline compiler packages
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         ca-certificates \
@@ -35,8 +44,15 @@ RUN apt-get update \
         zlib1g \
         libtinfo6 \
     && install -d -m 0755 /etc/apt/keyrings \
-    && curl -fsSL https://repo.radeon.com/rocm/rocm.gpg.key \
-        | gpg --dearmor -o /etc/apt/keyrings/rocm.gpg \
+    && curl -fsSL https://repo.radeon.com/rocm/rocm.gpg.key -o /tmp/rocm.gpg.key \
+    && printf '%s  /tmp/rocm.gpg.key\n' "${ROCM_GPG_SHA256}" | sha256sum -c - \
+    && GNUPGHOME="$(mktemp -d)" \
+    && gpg --batch --homedir "${GNUPGHOME}" --show-keys --with-colons --with-fingerprint /tmp/rocm.gpg.key \
+        | awk -F: '/^fpr:/ { print $10; exit }' \
+        | grep -Fxq "${ROCM_GPG_FPR}" \
+    && rm -rf "${GNUPGHOME}" \
+    && gpg --batch --dearmor -o /etc/apt/keyrings/rocm.gpg /tmp/rocm.gpg.key \
+    && rm -f /tmp/rocm.gpg.key \
     && chmod 644 /etc/apt/keyrings/rocm.gpg \
     && printf 'deb [arch=amd64 signed-by=/etc/apt/keyrings/rocm.gpg] https://repo.radeon.com/rocm/apt/%s/ noble main\n' \
         "${ROCM_VERSION}" > /etc/apt/sources.list.d/rocm.list \
@@ -52,11 +68,10 @@ RUN apt-get update \
     && printf 'gfx942\ngfx950\n' > /opt/rocm/bin/target.lst \
     && rm -rf /var/lib/apt/lists/* /tmp/* /var/tmp/*
 
-# 2. Python Gate-1 verification virtualenv
+# 2. Pinned Python Gate-1 verification virtualenv (no floating pip self-upgrade)
 COPY docker/requirements-gate1.txt /tmp/requirements-gate1.txt
 RUN python3 -m venv /opt/venv \
-    && /opt/venv/bin/pip install --no-cache-dir --upgrade pip \
-    && /opt/venv/bin/pip install --no-cache-dir -r /tmp/requirements-gate1.txt \
+    && /opt/venv/bin/pip install --no-cache-dir --no-deps -r /tmp/requirements-gate1.txt \
     && rm -f /tmp/requirements-gate1.txt
 
 # 3. Build-time CPU-only offline smoke verification (ZERO GPU / ZERO /dev/kfd)
@@ -106,5 +121,12 @@ RUN bash -euo pipefail -c '\
     && rm -f /tmp/rmb_smoke_kernel.hip /tmp/rmb_smoke_*.hsaco /tmp/rmb_smoke_*.notes /tmp/rmb_smoke_*.asm \
              /tmp/rmb_smoke_host.cpp /tmp/librmb_smoke_host.so'
 
+# 4. Non-root runtime user (uid/gid 10001); CI may also override via --user "$(id -u):$(id -g)" -e HOME=/tmp
+RUN groupadd --gid 10001 rocmbox \
+    && useradd --uid 10001 --gid 10001 --create-home --shell /bin/bash rocmbox \
+    && mkdir -p /workspace \
+    && chown -R rocmbox:rocmbox /workspace
+
 WORKDIR /workspace
+USER rocmbox
 CMD ["bash", "./scripts/run_gate1.sh"]

@@ -8,10 +8,19 @@ import sys
 from pathlib import Path
 
 SPDX_TOKEN = "SPDX-License-Identifier: Apache-2.0"
-TARGET_DIRS: tuple[str, ...] = ("src", "tests", "scripts", "kernels", "configs", "presets")
-TARGET_EXTENSIONS: frozenset[str] = frozenset(
-    {".py", ".sh", ".hip", ".hpp", ".cpp", ".yaml", ".yml"}
+TARGET_DIRS: tuple[str, ...] = (
+    "src",
+    "tests",
+    "scripts",
+    "kernels",
+    "configs",
+    "docker",
+    ".github",
 )
+TARGET_EXTENSIONS: frozenset[str] = frozenset(
+    {".py", ".sh", ".hip", ".hpp", ".cpp", ".yaml", ".yml", ".txt"}
+)
+TARGET_EXACT_NAMES: frozenset[str] = frozenset({"Dockerfile.rocm-offline"})
 SKIP_DIR_NAMES: frozenset[str] = frozenset(
     {
         ".git",
@@ -44,7 +53,7 @@ def check_spdx_headers(root: Path) -> tuple[int, list[str]]:
             rel_parts = path.relative_to(root).parts
             if any(part in SKIP_DIR_NAMES for part in rel_parts):
                 continue
-            if path.suffix.lower() not in TARGET_EXTENSIONS:
+            if path.suffix.lower() not in TARGET_EXTENSIONS and path.name not in TARGET_EXACT_NAMES:
                 continue
             checked += 1
             head_lines = path.read_text(encoding="utf-8").splitlines()[:HEADER_LINE_WINDOW]

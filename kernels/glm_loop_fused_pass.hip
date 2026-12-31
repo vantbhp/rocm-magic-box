@@ -137,11 +137,18 @@ extern "C" __global__ __launch_bounds__(256, 4) void glm_loop_fused_pass_bf16(
     uint32_t num_tokens,
     uint32_t hidden_dim,
     float eps,
-    uint32_t aligned_16
+    uint32_t aligned_16,
+    uint32_t num_xcds
 ) {
+    // Guard static shared reduction buffer s_wave_sq[4] (max 4 Wave64 waves = 256 threads).
+    if (blockDim.x == 0u || blockDim.x > 256u) {
+        return;
+    }
+
     __shared__ float s_wave_sq[4];
 
-    const uint32_t token_id = rmb::xcd_swizzle(blockIdx.x, gridDim.x, 8u);
+    const uint32_t eff_xcds = (num_xcds > 0u) ? num_xcds : 8u;
+    const uint32_t token_id = rmb::xcd_swizzle(blockIdx.x, gridDim.x, eff_xcds);
     if (token_id >= num_tokens || hidden_dim == 0u) {
         return;
     }
@@ -319,11 +326,18 @@ extern "C" __global__ __launch_bounds__(256, 4) void glm_loop_fused_pass_mxfp4(
     uint32_t fp4_row_stride_bytes,
     uint32_t scale_row_stride,
     float eps,
-    uint32_t aligned_16
+    uint32_t aligned_16,
+    uint32_t num_xcds
 ) {
+    // Guard static shared reduction buffer s_wave_sq[4] (max 4 Wave64 waves = 256 threads).
+    if (blockDim.x == 0u || blockDim.x > 256u) {
+        return;
+    }
+
     __shared__ float s_wave_sq[4];
 
-    const uint32_t token_id = rmb::xcd_swizzle(blockIdx.x, gridDim.x, 8u);
+    const uint32_t eff_xcds = (num_xcds > 0u) ? num_xcds : 8u;
+    const uint32_t token_id = rmb::xcd_swizzle(blockIdx.x, gridDim.x, eff_xcds);
     if (token_id >= num_tokens || hidden_dim == 0u) {
         return;
     }

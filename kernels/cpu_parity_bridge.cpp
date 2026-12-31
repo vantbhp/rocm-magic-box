@@ -133,15 +133,17 @@ void rmb_cpu_engram_hbm_gather(
     uint32_t gate_mode,
     uint32_t shard_mode,
     uint32_t use_prehashed,
-    uint32_t aligned_16
+    uint32_t aligned_16,
+    uint32_t num_xcds
 ) {
     (void)aligned_16;
     if (num_tokens == 0u || hidden_dim == 0u) {
         return;
     }
 
+    const uint32_t eff_xcds = (num_xcds > 0u) ? num_xcds : 8u;
     for (uint32_t blk = 0u; blk < num_tokens; ++blk) {
-        const uint32_t token_id = rmb::xcd_swizzle(blk, num_tokens, 8u);
+        const uint32_t token_id = rmb::xcd_swizzle(blk, num_tokens, eff_xcds);
         if (token_id >= num_tokens) {
             continue;
         }
@@ -207,7 +209,8 @@ void rmb_cpu_glm_loop_fused_pass_bf16(
     uint32_t num_tokens,
     uint32_t hidden_dim,
     float eps,
-    uint32_t aligned_16
+    uint32_t aligned_16,
+    uint32_t num_xcds
 ) {
     (void)aligned_16;
     if (num_tokens == 0u || hidden_dim == 0u) {
@@ -215,9 +218,10 @@ void rmb_cpu_glm_loop_fused_pass_bf16(
     }
 
     std::vector<float> blended(hidden_dim);
+    const uint32_t eff_xcds = (num_xcds > 0u) ? num_xcds : 8u;
 
     for (uint32_t blk = 0u; blk < num_tokens; ++blk) {
-        const uint32_t token_id = rmb::xcd_swizzle(blk, num_tokens, 8u);
+        const uint32_t token_id = rmb::xcd_swizzle(blk, num_tokens, eff_xcds);
         if (token_id >= num_tokens) {
             continue;
         }
@@ -266,7 +270,8 @@ void rmb_cpu_glm_loop_fused_pass_mxfp4(
     uint32_t fp4_row_stride_bytes,
     uint32_t scale_row_stride,
     float eps,
-    uint32_t aligned_16
+    uint32_t aligned_16,
+    uint32_t num_xcds
 ) {
     (void)aligned_16;
     if (num_tokens == 0u || hidden_dim == 0u) {
@@ -274,9 +279,10 @@ void rmb_cpu_glm_loop_fused_pass_mxfp4(
     }
 
     std::vector<float> blended(hidden_dim);
+    const uint32_t eff_xcds = (num_xcds > 0u) ? num_xcds : 8u;
 
     for (uint32_t blk = 0u; blk < num_tokens; ++blk) {
-        const uint32_t token_id = rmb::xcd_swizzle(blk, num_tokens, 8u);
+        const uint32_t token_id = rmb::xcd_swizzle(blk, num_tokens, eff_xcds);
         if (token_id >= num_tokens) {
             continue;
         }

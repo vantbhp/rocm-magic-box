@@ -1,5 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Surgical SGLang patch spec factory for GLM-5.4 fused looped-Transformer pass."""
+"""Surgical SGLang patch spec factory for GLM-5.4 fused looped-Transformer pass.
+
+Gate-1 vs Gate-2/Gate-3 Scope:
+    In Gate-1 (CPU-only offline verification), this module provides the reversible
+    kill-switch wrapper, fail-closed version/signature/SHA-256 verification contract,
+    5-invariant HIP Graph capture guard, and CPU NumPy reference implementation.
+    Binding to live SGLang container `.hsaco` execution via `hipModuleLaunchKernel`
+    and pinning exact upstream SGLang package/signature/checksum targets will be locked
+    during Gate-2 physical AMD Instinct silicon validation (`docs/AMD_GATE2_RUNBOOK.md`).
+"""
 
 from __future__ import annotations
 
@@ -27,7 +36,7 @@ def glm_loop_fused_pass_patched(
     eager_loaded: bool = True,
     has_python_tensor_branch: bool = False,
 ) -> Any:
-    """CPU-safe static-pass GLM loop step with zero Python tensor branching."""
+    """CPU-safe static-pass GLM loop reference with zero Python tensor branching."""
     del stream, is_capturing, eager_loaded, has_python_tensor_branch
     states = np.asarray(hidden_states, dtype=np.float32)
     step_scale = np.float32(residual_scale / float(pass_index + 1))
@@ -66,6 +75,11 @@ def build_glm_loop_patch_spec(
     precondition_check: Callable[..., bool] | None = None,
     require_explicit_stream: bool = False,
     supported_arches: frozenset[str] = SUPPORTED_PATCH_ARCHES,
+    expected_package: str | None = None,
+    min_version: str | None = None,
+    max_version: str | None = None,
+    expected_params: tuple[str, ...] | None = None,
+    target_sha256: str | None = None,
 ) -> PatchSpec:
     """Create a PatchSpec binding glm_loop_fused_pass onto a target module or object."""
     guard = HipGraphGuard(
@@ -84,4 +98,9 @@ def build_glm_loop_patch_spec(
         precondition_check=precondition_check,
         hip_graph_guard=guard,
         guard_context_extractor=_extract_glm_loop_guard_context,
+        expected_package=expected_package,
+        min_version=min_version,
+        max_version=max_version,
+        expected_params=expected_params,
+        target_sha256=target_sha256,
     )

@@ -92,9 +92,11 @@ extern "C" __global__ __launch_bounds__(256, 4) void engram_hbm_gather(
     uint32_t gate_mode,
     uint32_t shard_mode,
     uint32_t use_prehashed,
-    uint32_t aligned_16
+    uint32_t aligned_16,
+    uint32_t num_xcds
 ) {
-    const uint32_t token_id = rmb::xcd_swizzle(blockIdx.x, gridDim.x, 8u);
+    const uint32_t eff_xcds = (num_xcds > 0u) ? num_xcds : 8u;
+    const uint32_t token_id = rmb::xcd_swizzle(blockIdx.x, gridDim.x, eff_xcds);
     if (token_id >= num_tokens || hidden_dim == 0u) {
         return;
     }

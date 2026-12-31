@@ -83,9 +83,9 @@ def test_mi325x_preset_native_fp8_feasible() -> None:
     assert island_a.status in (IslandStatus.FEASIBLE, IslandStatus.OPTIMAL)
     assert island_b.status in (IslandStatus.FEASIBLE, IslandStatus.OPTIMAL)
     assert island_a.total_weights_hbm_gib == pytest.approx(717.19, abs=0.02)
-    assert island_a.available_kv_gib == pytest.approx(234.81, abs=0.02)
+    assert island_a.available_kv_gib == pytest.approx(234.11, abs=0.02)
     assert island_b.total_weights_hbm_gib == pytest.approx(705.01, abs=0.02)
-    assert island_b.available_kv_gib == pytest.approx(246.99, abs=0.02)
+    assert island_b.available_kv_gib == pytest.approx(246.29, abs=0.02)
     assert not any(d.code == "FP8_FORMAT_ADAPTATION" for d in plan.diagnostics)
     assert not any(d.code == "COMPUTE_DEGRADED_MXFP4" for d in plan.diagnostics)
 
@@ -103,16 +103,15 @@ def test_mi300x_preset_degraded_compute_but_feasible() -> None:
     island_a, island_b = plan.islands
     assert island_a.status == IslandStatus.DEGRADED_COMPUTE
     assert island_b.status == IslandStatus.DEGRADED_COMPUTE
-    assert island_a.available_kv_gib == pytest.approx(220.75, abs=0.05)
-    assert island_b.available_kv_gib == pytest.approx(283.42, abs=0.05)
+    assert island_a.available_kv_gib == pytest.approx(220.55, abs=0.05)
+    assert island_b.available_kv_gib == pytest.approx(283.23, abs=0.05)
 
     for isl in plan.islands:
         codes = {d.code for d in isl.diagnostics}
         assert "COMPUTE_DEGRADED_MXFP4" in codes
-        assert "FP8_FORMAT_ADAPTATION" in codes
-        fp8_diag = next(d for d in isl.diagnostics if d.code == "FP8_FORMAT_ADAPTATION")
-        assert "240" in fp8_diag.message
-        assert "448" in fp8_diag.message
+        # dual_750b_mi300x.yaml now uses fnuz_e4m3 matching MI300X gfx942 hardware, and MXFP4
+        # uses E8M0 power-of-2 block scales (not FP8 E4M3), so no false FP8_FORMAT_ADAPTATION fires.
+        assert "FP8_FORMAT_ADAPTATION" not in codes
 
 
 def test_hard_oom_fp8_workloads_on_mi300x() -> None:
@@ -123,15 +122,15 @@ def test_hard_oom_fp8_workloads_on_mi300x() -> None:
     assert plan.feasible is False
     island_a, island_b = plan.islands
 
-    # Island A: 717.19 GiB weights + 72.0 GiB overhead vs 768 GiB -> -21.19 GiB deficit
+    # Island A: 717.19 GiB weights vs 695.81 GiB static pool (0.906 * 768) -> -21.38 GiB deficit
     assert island_a.status == IslandStatus.OOM
-    assert island_a.available_kv_gib == pytest.approx(-21.19, abs=0.02)
+    assert island_a.available_kv_gib == pytest.approx(-21.38, abs=0.02)
     assert island_a.max_kv_tokens == 0
     assert any(d.code == "HBM_OOM" and d.severity == Severity.ERROR for d in island_a.diagnostics)
 
-    # Island B: official zai-org/GLM-5.4-FP8 (757 GB dec -> 705.01 GiB) + 72 GiB > 768 GiB -> OOM
+    # Island B: official zai-org/GLM-5.4-FP8 (757 GB dec -> 705.01 GiB) vs 695.81 GiB -> -9.20 GiB OOM
     assert island_b.status == IslandStatus.OOM
-    assert island_b.available_kv_gib == pytest.approx(-9.01, abs=0.02)
+    assert island_b.available_kv_gib == pytest.approx(-9.20, abs=0.02)
     assert island_b.max_kv_tokens == 0
     assert any(d.code == "HBM_OOM" and d.severity == Severity.ERROR for d in island_b.diagnostics)
 
@@ -422,25 +421,42 @@ def test_emitter_refuses_oom_and_strict_degraded_and_writes_valid_artifacts(
     assert emitted_names == {
         "plan.json",
         "00_partition_amd_smi.sh",
+        "99_rollback_partition_spx.sh",
         "docker-compose.yml",
         "launch_island_a.sh",
         "launch_island_b.sh",
     }
 
-    # Validate plan.json round-trips cleanly through Pydantic
-    parsed_plan = PlanResult.model_validate(
-        json.loads((out_dir / "plan.json").read_text(encoding="utf-8"))
-    )
+    # Validate plan.json round-trips cleanly through Pydantic and carries schema_version + vms
+    raw_plan_json = json.loads((out_dir / "plan.json").read_text(encoding="utf-8"))
+    assert raw_plan_json["schema_version"] == "magic-box/v1"
+    assert len(raw_plan_json["vms"]) == 2
+    parsed_plan = PlanResult.model_validate(raw_plan_json)
     assert parsed_plan == degraded_plan
 
-    # Validate compose YAML parses cleanly
+    # Validate compose YAML parses cleanly and enforces hardening (no shm_size with ipc:host, IPC_LOCK, HF_HOME, healthcheck, loopback bind)
     compose_data: dict[str, Any] = yaml.safe_load(
         (out_dir / "docker-compose.yml").read_text(encoding="utf-8")
     )
     assert set(compose_data["services"].keys()) == {"island_a", "island_b"}
+    for svc_name, port in (("island_a", 30000), ("island_b", 30001)):
+        svc = compose_data["services"][svc_name]
+        assert svc["ipc"] == "host"
+        assert "shm_size" not in svc
+        assert "IPC_LOCK" in svc["cap_add"]
+        assert "SYS_PTRACE" in svc["cap_add"]
+        assert svc["ports"] == [f"${{ROCM_BOX_BIND_HOST:-127.0.0.1}}:{port}:{port}"]
+        assert any("/var/cache/huggingface" in vol for vol in svc["volumes"])
+        assert "HF_TOKEN" in svc["environment"]
+        assert "healthcheck" in svc
 
     # Validate scripts are executable, contain required guards, and pass `bash -n`
-    for script_name in ("00_partition_amd_smi.sh", "launch_island_a.sh", "launch_island_b.sh"):
+    for script_name in (
+        "00_partition_amd_smi.sh",
+        "99_rollback_partition_spx.sh",
+        "launch_island_a.sh",
+        "launch_island_b.sh",
+    ):
         script_path = out_dir / script_name
         mode = os.stat(script_path).st_mode
         assert bool(mode & stat.S_IXUSR), f"{script_name} must be executable"
@@ -461,7 +477,14 @@ def test_emitter_refuses_oom_and_strict_degraded_and_writes_valid_artifacts(
     launch_a_text = (out_dir / "launch_island_a.sh").read_text(encoding="utf-8")
     launch_b_text = (out_dir / "launch_island_b.sh").read_text(encoding="utf-8")
     assert "unset CUDA_VISIBLE_DEVICES" in launch_a_text
+    assert "export ROCR_VISIBLE_DEVICES=0,1,2,3" in launch_a_text
+    assert "export HIP_VISIBLE_DEVICES=0,1,2,3" in launch_a_text
+    # Bare-metal collision fix: Island B MUST export host GPUs 4,5,6,7 (never 0,1,2,3!)
+    assert "export ROCR_VISIBLE_DEVICES=4,5,6,7" in launch_b_text
+    assert "export HIP_VISIBLE_DEVICES=4,5,6,7" in launch_b_text
     assert "numactl --cpunodebind=0 --membind=0" in launch_a_text
     assert "numactl --cpunodebind=1 --membind=1" in launch_b_text
     assert "sglang.launch_server" in launch_a_text
     assert "sglang.launch_server" in launch_b_text
+    assert "--enable-metrics" in launch_a_text
+    assert "--served-model-name" in launch_a_text

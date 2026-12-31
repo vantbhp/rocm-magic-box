@@ -113,8 +113,14 @@ payload = {
 Path(out_path).write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
 PY
 
-python3 -m pip install --no-deps --no-build-isolation .
+# Install wheel into a writable per-user site directory so /opt/venv stays read-only
+# even when invoked via `docker run --user "$(id -u):$(id -g)" -e HOME=/tmp`.
+PKG_TARGET="${HOME:-/tmp}/rocm_box_site"
+mkdir -p "${PKG_TARGET}"
+python3 -m pip install --no-deps --no-build-isolation --target "${PKG_TARGET}" --upgrade .
 pip_rc=$?
+export PYTHONPATH="${PKG_TARGET}:${PYTHONPATH:-}"
+export PATH="${PKG_TARGET}/bin:${PATH}"
 if [ "${pip_rc}" -ne 0 ]; then
     stage0_rc="${pip_rc}"
     stage0_detail="Offline package pip install failed (rc=${pip_rc})"
@@ -395,10 +401,10 @@ t1="$(now_sec)"
 record_stage "stage_6" "Static Hygiene (ruff / mypy / mockup / SPDX)" "${stage6_rc}" "$(elapsed_sec "${t0}" "${t1}")" "${stage6_detail}"
 
 # ------------------------------------------------------------------
-# Stage 7: Deterministic Gate-1 JSON & Markdown Report Generation
+# Stage 7: Deterministic Gate-1 JSON, Markdown & SHA-256 Attestation Generation
 # ------------------------------------------------------------------
-echo "[Stage 7] Generating reports/gate1_report.json and reports/gate1_summary.md..."
-python3 scripts/generate_gate1_report.py --reports-dir reports
+echo "[Stage 7] Generating reports/gate1_report.json, reports/gate1_summary.md & reports/gate1_attestation.json..."
+python3 scripts/generate_gate1_report.py --reports-dir reports --repo-root "${REPO_ROOT}"
 stage7_rc=$?
 if [ "${stage7_rc}" -ne 0 ]; then
     overall_rc=1

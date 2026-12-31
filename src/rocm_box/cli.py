@@ -18,13 +18,14 @@ from rocm_box.fallback.csv_auditor import CsvAuditReport, audit_stack_shapes
 from rocm_box.fallback.log_scanner import LogAuditReport, scan_sglang_log
 from rocm_box.planner.calculator import load_stack_config, plan_stack
 from rocm_box.planner.emitter import emit_stack_artifacts
+from rocm_box.planner.mesh_export import VALID_COST_TIERS, render_mesh_export_yaml
 from rocm_box.planner.schema import (
     DEC_GB_TO_GIB,
     AcceleratorSKU,
     Diagnostic,
-    IslandStatus,
     PlanResult,
     Severity,
+    VmStatus,
 )
 from rocm_box.verifier.isa_auditor import HsacoAuditReport, audit_hsaco
 
@@ -187,14 +188,14 @@ def _has_strict_plan_warnings(plan: PlanResult) -> bool:
     if plan.has_degraded_compute:
         return True
     return any(
-        isl.status in (IslandStatus.TIGHT, IslandStatus.DEGRADED_COMPUTE) for isl in plan.islands
+        vm.status in (VmStatus.TIGHT, VmStatus.DEGRADED_COMPUTE) for vm in plan.vms
     )
 
 
 def _is_plan_oom(plan: PlanResult) -> bool:
     if not plan.feasible:
         return True
-    return any(isl.status in (IslandStatus.OOM, IslandStatus.INCOMPATIBLE) for isl in plan.islands)
+    return any(vm.status in (VmStatus.OOM, VmStatus.INCOMPATIBLE) for vm in plan.vms)
 
 
 @app.command("plan")
@@ -289,10 +290,10 @@ def emit_cmd(
             f"[bold red]Refusing to emit:[/bold red] Stack '{plan.stack_name}' is OOM / "
             f"infeasible on {plan.sku.value}."
         )
-        for isl in plan.islands:
-            if isl.status == IslandStatus.OOM:
+        for vm in plan.vms:
+            if vm.status == VmStatus.OOM:
                 err_console.print(
-                    f"  - {isl.island_id} ({isl.name}): avail KV = {isl.available_kv_gib:.1f} GiB"
+                    f"  - {vm.vm_id} ({vm.name}): avail KV = {vm.available_kv_gib:.1f} GiB"
                 )
         raise typer.Exit(code=1)
 
@@ -691,3 +692,85 @@ def doctor_cmd(
 
     if report.overall_status == "FAIL":
         raise typer.Exit(code=1)
+
+
+@app.command("export-mesh")
+def export_mesh_cmd(
+    stack_yaml: Annotated[
+        Path,
+        typer.Argument(
+            exists=True,
+            readable=True,
+            help="Path to a validated rocm-magic-box stack YAML file.",
+        ),
+    ],
+    node_id: Annotated[
+        str | None,
+        typer.Option(
+            "--node-id",
+            help="Override mesh node_id slug (default: amd-<sku>-<partition>-01).",
+        ),
+    ] = None,
+    tailscale_ip: Annotated[
+        str,
+        typer.Option(
+            "--tailscale-ip",
+            help="Private Tailscale CGNAT, RFC1918, or loopback IP for backend slice endpoints.",
+        ),
+    ] = "100.64.20.1",
+    cost_tier: Annotated[
+        str,
+        typer.Option(
+            "--cost-tier",
+            help="Ordinal cost tier: spot_burst, economy, workhorse, or flagship.",
+        ),
+    ] = "workhorse",
+    sku: Annotated[
+        AcceleratorSKU | None,
+        typer.Option("--sku", case_sensitive=False, help="Optional target AMD Instinct SKU override."),
+    ] = None,
+    output: Annotated[
+        Path | None,
+        typer.Option(
+            "--output",
+            help="Optional destination YAML file path (prints to stdout if omitted).",
+        ),
+    ] = None,
+    fragment: Annotated[
+        bool,
+        typer.Option(
+            "--fragment",
+            help="Emit a reusable magic-box-node/v1 fragment instead of standalone magic-box-mesh/v1 MeshConfig.",
+        ),
+    ] = False,
+) -> None:
+    """Export a validated AMD Instinct stack as a `magic-box-mesh/v1` or `magic-box-node/v1` YAML."""
+    norm_cost = cost_tier.strip().lower()
+    if norm_cost not in VALID_COST_TIERS:
+        err_console.print(
+            f"[bold red]Invalid --cost-tier:[/bold red] '{cost_tier}'. "
+            f"Expected one of: {', '.join(sorted(VALID_COST_TIERS))}."
+        )
+        raise typer.Exit(code=1)
+
+    try:
+        config = load_stack_config(stack_yaml)
+        rendered = render_mesh_export_yaml(
+            config,
+            sku_override=sku,
+            node_id=node_id,
+            tailscale_ip=tailscale_ip,
+            cost_tier=norm_cost,
+            fragment=fragment,
+            stack_path=stack_yaml,
+        )
+    except Exception as exc:
+        err_console.print(f"[bold red]Mesh export error:[/bold red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    if output is not None:
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output.write_text(rendered, encoding="utf-8")
+        console.print(f"[bold green]Exported mesh YAML:[/bold green] {output}")
+    else:
+        typer.echo(rendered, nl=False)

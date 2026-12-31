@@ -1,5 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Surgical SGLang patch spec factory for DeepSeek Engram HBM gather."""
+"""Surgical SGLang patch spec factory for DeepSeek Engram HBM gather.
+
+Gate-1 vs Gate-2/Gate-3 Scope:
+    In Gate-1 (CPU-only offline verification), this module provides the reversible
+    kill-switch wrapper, fail-closed version/signature/SHA-256 verification contract,
+    5-invariant HIP Graph capture guard, and CPU NumPy reference implementation.
+    Binding to live SGLang container `.hsaco` execution via `hipModuleLaunchKernel`
+    and pinning exact upstream SGLang package/signature/checksum targets will be locked
+    during Gate-2 physical AMD Instinct silicon validation (`docs/AMD_GATE2_RUNBOOK.md`).
+"""
 
 from __future__ import annotations
 
@@ -28,7 +37,7 @@ def engram_hbm_gather_patched(
     mask_buffer: object = None,
     has_python_tensor_branch: bool = False,
 ) -> Any:
-    """CPU-safe vectorized Engram HBM gather kernel with in-place output_buffer support."""
+    """CPU-safe vectorized Engram HBM gather reference with in-place output_buffer support."""
     del stream, is_capturing, eager_loaded, pass_index, mask_buffer, has_python_tensor_branch
     table_arr = np.asarray(table)
     idx_arr = np.asarray(indices, dtype=np.int64)
@@ -69,6 +78,11 @@ def build_engram_patch_spec(
     precondition_check: Callable[..., bool] | None = None,
     require_explicit_stream: bool = False,
     supported_arches: frozenset[str] = SUPPORTED_PATCH_ARCHES,
+    expected_package: str | None = None,
+    min_version: str | None = None,
+    max_version: str | None = None,
+    expected_params: tuple[str, ...] | None = None,
+    target_sha256: str | None = None,
 ) -> PatchSpec:
     """Create a PatchSpec binding engram_hbm_gather onto a target module or object."""
     guard = HipGraphGuard(
@@ -87,4 +101,9 @@ def build_engram_patch_spec(
         precondition_check=precondition_check,
         hip_graph_guard=guard,
         guard_context_extractor=_extract_engram_guard_context,
+        expected_package=expected_package,
+        min_version=min_version,
+        max_version=max_version,
+        expected_params=expected_params,
+        target_sha256=target_sha256,
     )

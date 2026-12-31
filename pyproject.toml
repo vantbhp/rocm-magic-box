@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "rocm-magic-box"
-version = "0.1.1"
+version = "0.1.2"
 description = "VMware for AI Inference — GPU Hypervisor for Mixed-Quantization Multi-Model Serving on AMD Instinct (gfx942 / gfx950)"
 readme = "README.md"
 license = { file = "LICENSE" }

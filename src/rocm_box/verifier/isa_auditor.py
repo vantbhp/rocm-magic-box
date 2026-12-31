@@ -2,16 +2,19 @@
 """Gate-1 Static AMDGPU ISA Auditor for AMD Instinct CDNA3 (gfx942) & CDNA4 (gfx950).
 
 Parses COV5 AMDHSA metadata from `llvm-readobj --notes` and per-kernel AMDGCN
-disassembly from `llvm-objdump -d --mcpu=<arch>` to enforce five hard hardware gates:
+disassembly from `llvm-objdump -d --mcpu=<arch>` to enforce six hard hardware gates:
 
 - ISA-01: Wave64 execution only (`.wavefront_size == 64`).
 - ISA-02: Zero register spills (`private_segment_fixed_size == 0`, no dynamic stack,
-          `vgpr_spill_count == 0`, zero `scratch_*` / scratch-targeted `buffer_*` ops).
+          `vgpr_spill_count == 0`, `sgpr_spill_count == 0`, zero `scratch_*` /
+          scratch-targeted `buffer_*` ops).
 - ISA-03: Unified VGPR/AGPR & SGPR occupancy (`.vgpr_count` already accounts for
           unified VGPR+AGPR footprint on gfx942/gfx950 — never summed with `.agpr_count`).
 - ISA-04: Architecture LDS budget (`65536 B` on gfx942, `163840 B` on gfx950).
 - ISA-05: 128-bit vectorized global loads (`global_load_dwordx4` / `buffer_load_dwordx4` /
           `global_load_b128`) and zero `flat_load_*` / `flat_store_*` address-space fallback.
+- ISA-06: Native `gfx950` MXFP4 conversion (`v_cvt_scalef32_*_fp4`, `mxfp4_cvt_ops > 0`)
+          enforced on CDNA4 MXFP4 kernels.
 """
 
 from __future__ import annotations
@@ -316,6 +319,7 @@ def _audit_single_kernel(
     max_vgprs: int,
     min_waves_per_simd: int,
     require_vector_load: bool,
+    require_mxfp4_cvt: bool | None = None,
 ) -> KernelIsaAudit:
     profile = _ARCH_PROFILE_MAP[arch]
 
@@ -347,11 +351,12 @@ def _audit_single_kernel(
         else f"Expected Wave64, observed wavefront_size={wavefront_size}.",
     )
 
-    # ISA-02: Zero register / stack spills
+    # ISA-02: Zero register / stack spills (VGPR + SGPR + private scratch + asm scratch ops)
     isa02_pass = (
         private_seg == 0
         and not uses_dynamic_stack
         and vgpr_spill_count == 0
+        and sgpr_spill_count == 0
         and opcode_stats.scratch_mem_ops == 0
     )
     rule_isa02 = IsaRuleResult(
@@ -359,12 +364,16 @@ def _audit_single_kernel(
         passed=isa02_pass,
         observed=(
             f"private_seg={private_seg}B, dynamic_stack={uses_dynamic_stack}, "
-            f"vgpr_spill={vgpr_spill_count}, scratch_ops={opcode_stats.scratch_mem_ops}"
+            f"vgpr_spill={vgpr_spill_count}, sgpr_spill={sgpr_spill_count}, "
+            f"scratch_ops={opcode_stats.scratch_mem_ops}"
         ),
-        threshold="private_seg==0, dynamic_stack==False, vgpr_spill==0, scratch_ops==0",
-        detail="Zero private scratch memory and zero spill instructions."
+        threshold=(
+            "private_seg==0, dynamic_stack==False, vgpr_spill==0, "
+            "sgpr_spill==0, scratch_ops==0"
+        ),
+        detail="Zero private scratch memory and zero VGPR/SGPR spill instructions."
         if isa02_pass
-        else "Detected register spill or private scratch memory usage.",
+        else "Detected VGPR/SGPR register spill or private scratch memory usage.",
     )
 
     # ISA-03: Unified VGPR/AGPR & SGPR occupancy (never double-count .vgpr_count + .agpr_count!)
@@ -382,7 +391,9 @@ def _audit_single_kernel(
         else:
             max_wg_per_cu = profile.lds_bytes_per_cu // lds_alloc
             waves_per_wg = max(1, (max(64, max_flat_wg) + 63) // 64)
-            waves_lds = min(8, (max_wg_per_cu * waves_per_wg) // 4)
+            # When at least 1 workgroup fits in CU LDS, at least 1 wave can reside on a SIMD
+            # (avoid floor-division bug `(1 * 1) // 4 == 0` when max_wg_per_cu >= 1).
+            waves_lds = min(8, max(1, (max_wg_per_cu * waves_per_wg) // 4)) if max_wg_per_cu >= 1 else 0
 
     waves_simd = min(8, waves_vec, waves_sgpr, waves_lds)
     effective_vgpr_limit = min(profile.max_vgprs_per_lane, max_vgprs)
@@ -443,7 +454,35 @@ def _audit_single_kernel(
         else "Missing 128-bit global vector load or detected forbidden flat_load/flat_store ops.",
     )
 
-    rules = (rule_isa01, rule_isa02, rule_isa03, rule_isa04, rule_isa05)
+    # ISA-06: Native CDNA4 (gfx950) MXFP4 scaled conversion instruction verification
+    is_mxfp4_kernel = "mxfp4" in kernel_name.lower() or "mxfp4" in symbol_name.lower()
+    enforce_mxfp4 = (
+        require_mxfp4_cvt
+        if require_mxfp4_cvt is not None
+        else (arch == GfxArch.GFX950 and is_mxfp4_kernel)
+    )
+    if enforce_mxfp4:
+        isa06_pass = opcode_stats.mxfp4_cvt_ops > 0
+        rule_isa06 = IsaRuleResult(
+            rule_id="ISA-06",
+            passed=isa06_pass,
+            observed=f"mxfp4_cvt_ops={opcode_stats.mxfp4_cvt_ops}",
+            threshold="mxfp4_cvt_ops>=1 (v_cvt_scalef32_*_fp4 on gfx950)",
+            detail="Native gfx950 v_cvt_scalef32_*_fp4 hardware conversion verified."
+            if isa06_pass
+            else "Expected native gfx950 v_cvt_scalef32_*_fp4 instruction(s) in MXFP4 kernel; observed 0 (silent ALU fallback).",
+        )
+        rules: tuple[IsaRuleResult, ...] = (
+            rule_isa01,
+            rule_isa02,
+            rule_isa03,
+            rule_isa04,
+            rule_isa05,
+            rule_isa06,
+        )
+    else:
+        rules = (rule_isa01, rule_isa02, rule_isa03, rule_isa04, rule_isa05)
+
     failed = tuple(r.rule_id for r in rules if not r.passed)
 
     return KernelIsaAudit(
@@ -478,6 +517,7 @@ def audit_kernel_artifacts(
     max_vgprs: int = 128,
     min_waves_per_simd: int = 4,
     require_vector_load: bool = True,
+    require_mxfp4_cvt: bool | None = None,
 ) -> HsacoAuditReport:
     """Audit pre-extracted `llvm-readobj --notes` and `llvm-objdump -d` outputs."""
     resolved_arch = _resolve_arch(arch)
@@ -493,6 +533,7 @@ def audit_kernel_artifacts(
             max_vgprs=max_vgprs,
             min_waves_per_simd=min_waves_per_simd,
             require_vector_load=require_vector_load,
+            require_mxfp4_cvt=require_mxfp4_cvt,
         )
         for entry in kernel_entries
     )
@@ -519,6 +560,7 @@ def audit_hsaco(
     max_vgprs: int = 128,
     min_waves_per_simd: int = 4,
     require_vector_load: bool = True,
+    require_mxfp4_cvt: bool | None = None,
     llvm_readobj: str | None = None,
     llvm_objdump: str | None = None,
 ) -> HsacoAuditReport:
@@ -536,12 +578,14 @@ def audit_hsaco(
         check=True,
         capture_output=True,
         text=True,
+        timeout=60,
     )
     disasm_proc = subprocess.run(
         [objdump_bin, "-d", f"--mcpu={resolved_arch.value}", str(path)],
         check=True,
         capture_output=True,
         text=True,
+        timeout=60,
     )
 
     return audit_kernel_artifacts(
@@ -552,6 +596,7 @@ def audit_hsaco(
         max_vgprs=max_vgprs,
         min_waves_per_simd=min_waves_per_simd,
         require_vector_load=require_vector_load,
+        require_mxfp4_cvt=require_mxfp4_cvt,
     )
 
 
@@ -625,7 +670,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             f"lds={k.group_segment_fixed_size}B priv={k.private_segment_fixed_size}B "
             f"waves/simd={k.estimated_waves_per_simd} "
             f"vec_ld={k.opcode_stats.vector_global_loads} "
-            f"flat={k.opcode_stats.flat_mem_ops} scratch={k.opcode_stats.scratch_mem_ops}"
+            f"flat={k.opcode_stats.flat_mem_ops} scratch={k.opcode_stats.scratch_mem_ops} "
+            f"mxfp4_cvt={k.opcode_stats.mxfp4_cvt_ops}"
         )
         for rule in k.rules:
             if not rule.passed:

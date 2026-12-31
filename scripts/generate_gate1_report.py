@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import argparse
+import datetime as dt
+import hashlib
 import json
 import sys
 import xml.etree.ElementTree as ET
@@ -407,29 +409,99 @@ def render_gate1_markdown(report: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def build_gate1_attestation(
+    report: dict[str, Any],
+    reports_dir: Path,
+    repo_root: Path,
+) -> dict[str, Any]:
+    """Build a deterministic SHA-256 Gate-1 attestation JSON covering reports, HSACOs, and lockfiles."""
+    candidates: list[Path] = [
+        reports_dir / "gate1_report.json",
+        reports_dir / "gate1_summary.md",
+        reports_dir / "pytest_junit.xml",
+        repo_root / "uv.lock",
+        repo_root / "docker" / "Dockerfile.rocm-offline",
+        repo_root / "docker" / "requirements-gate1.txt",
+    ]
+    candidates.extend(sorted(reports_dir.glob("isa_audit_*.json")))
+    build_dir = repo_root / "build"
+    if build_dir.is_dir():
+        candidates.extend(sorted(build_dir.glob("*.hsaco")))
+        candidates.extend(sorted(build_dir.glob("librmb_cpu_parity.*")))
+
+    artifacts: list[dict[str, Any]] = []
+    seen: set[Path] = set()
+    for path in candidates:
+        resolved = path.resolve()
+        if resolved in seen or not path.is_file():
+            continue
+        seen.add(resolved)
+        try:
+            rel_name = resolved.relative_to(repo_root.resolve()).as_posix()
+        except ValueError:
+            rel_name = path.as_posix()
+        artifacts.append(
+            {
+                "path": rel_name,
+                "size_bytes": path.stat().st_size,
+                "sha256": _sha256_file(path),
+            }
+        )
+
+    prov = cast(dict[str, Any], report.get("provenance", {}))
+    return {
+        "schema_version": "magic-box-attestation/v1",
+        "gate": "gate1_offline_rocm",
+        "overall_status": report.get("overall_status", "FAIL"),
+        "generated_at_utc": dt.datetime.now(dt.UTC).isoformat(),
+        "git_sha": prov.get("git_sha", "unknown"),
+        "rocm_version": prov.get("rocm_version", "unavailable"),
+        "artifacts": artifacts,
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Generate Gate-1 JSON and Markdown reports")
+    parser = argparse.ArgumentParser(description="Generate Gate-1 JSON, Markdown, and SHA-256 attestation reports")
     parser.add_argument(
         "--reports-dir",
         type=Path,
         default=Path("reports"),
         help="Directory containing Gate-1 stage outputs and ISA audit JSONs",
     )
+    parser.add_argument(
+        "--repo-root",
+        type=Path,
+        default=Path(__file__).resolve().parent.parent,
+        help="Repository root directory for locating build/ and supply-chain lockfiles",
+    )
     args = parser.parse_args(argv)
 
     reports_dir: Path = args.reports_dir
     reports_dir.mkdir(parents=True, exist_ok=True)
+    repo_root: Path = args.repo_root.resolve()
 
     report = build_gate1_report(reports_dir)
     json_out = reports_dir / "gate1_report.json"
     md_out = reports_dir / "gate1_summary.md"
+    attestation_out = reports_dir / "gate1_attestation.json"
 
     json_out.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     md_out.write_text(render_gate1_markdown(report), encoding="utf-8")
 
+    attestation = build_gate1_attestation(report, reports_dir, repo_root)
+    attestation_out.write_text(json.dumps(attestation, indent=2) + "\n", encoding="utf-8")
+
     print(
-        f"generate_gate1_report: wrote {json_out} and {md_out} "
-        f"(overall_status={report['overall_status']})"
+        f"generate_gate1_report: wrote {json_out}, {md_out}, and {attestation_out} "
+        f"(overall_status={report['overall_status']}, attested={len(attestation['artifacts'])})"
     )
     return 0
 

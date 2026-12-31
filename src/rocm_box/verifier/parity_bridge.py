@@ -133,7 +133,7 @@ def build_parity_library(
     cmd.extend([str(src_cpp), "-o", str(tmp_out)])
 
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        proc = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=120)
         if proc.returncode != 0:
             raise RuntimeError(
                 f"Failed to compile {src_cpp} with {cxx} (exit={proc.returncode}):\n"
@@ -230,6 +230,7 @@ class ParityBridge:
             ctypes.c_uint32,
             ctypes.c_uint32,
             ctypes.c_uint32,
+            ctypes.c_uint32,
         ]
         lib.rmb_cpu_engram_hbm_gather.restype = None
 
@@ -244,6 +245,7 @@ class ParityBridge:
             ctypes.c_uint32,
             ctypes.c_uint32,
             ctypes.c_float,
+            ctypes.c_uint32,
             ctypes.c_uint32,
         ]
         lib.rmb_cpu_glm_loop_fused_pass_bf16.restype = None
@@ -262,6 +264,7 @@ class ParityBridge:
             ctypes.c_uint32,
             ctypes.c_uint32,
             ctypes.c_float,
+            ctypes.c_uint32,
             ctypes.c_uint32,
         ]
         lib.rmb_cpu_glm_loop_fused_pass_mxfp4.restype = None
@@ -316,6 +319,7 @@ class ParityBridge:
         gate_logits: NDArray[np.float32] | None = None,
         use_prehashed: bool = False,
         aligned_16: bool = True,
+        num_xcds: int = 8,
     ) -> NDArray[np.uint16]:
         """Run CPU numerical parity mirror of `engram_hbm_gather.hip`."""
         tbl = np.ascontiguousarray(table_bytes, dtype=np.uint8)
@@ -354,6 +358,7 @@ class ParityBridge:
             int(shard_mode),
             1 if use_prehashed else 0,
             1 if aligned_16 else 0,
+            int(num_xcds),
         )
         return out
 
@@ -368,6 +373,7 @@ class ParityBridge:
         kv_cache_init_bf16: NDArray[np.uint16] | None = None,
         eps: float = 1e-6,
         aligned_16: bool = True,
+        num_xcds: int = 8,
     ) -> tuple[NDArray[np.uint16], NDArray[np.uint16]]:
         """Run CPU numerical parity mirror of `glm_loop_fused_pass_bf16`."""
         h1 = np.ascontiguousarray(h_loop1_bf16, dtype=np.uint16)
@@ -404,6 +410,7 @@ class ParityBridge:
             hidden_dim,
             float(eps),
             1 if aligned_16 else 0,
+            int(num_xcds),
         )
         return out_norm, kv_out
 
@@ -419,6 +426,7 @@ class ParityBridge:
         kv_cache_init_bf16: NDArray[np.uint16] | None = None,
         eps: float = 1e-6,
         aligned_16: bool = True,
+        num_xcds: int = 8,
     ) -> tuple[NDArray[np.uint16], NDArray[np.uint16]]:
         """Run CPU numerical parity mirror of `glm_loop_fused_pass_mxfp4`."""
         h1 = np.ascontiguousarray(h_loop1_bf16, dtype=np.uint16)
@@ -477,6 +485,7 @@ class ParityBridge:
             scale_row_stride,
             float(eps),
             1 if aligned_16 else 0,
+            int(num_xcds),
         )
         return out_norm, kv_out
 

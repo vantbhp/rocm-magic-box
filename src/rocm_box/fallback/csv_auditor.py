@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Offline AITER tuned CSV shape auditor for Dual-750B ROCm stacks."""
+"""Offline AITER tuned CSV shape auditor for Dual-750B & CPX Multi-Tenant ROCm stacks."""
 
 from __future__ import annotations
 
@@ -8,10 +8,12 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Literal
 
-from rocm_box.planner.schema import Dual750BStackConfig, StrictModel, WeightDType
+from rocm_box.planner.schema import HypervisorStackConfig, QuantFormat, StrictModel
 
 A8W8_GEMM_CSV = "a8w8_blockscale_tuned_gemm.csv"
 A4W4_GEMM_CSV = "a4w4_blockscale_tuned_gemm.csv"
+BF16_GEMM_CSV = "bf16_tuned_gemm.csv"
+AWQ_GEMM_CSV = "w4a16_awq_tuned_gemm.csv"
 TUNED_FMOE_CSV = "tuned_fmoe.csv"
 
 _FALLBACK_LIBTYPES: frozenset[str] = frozenset({"", "torch", "pytorch", "fallback", "none"})
@@ -50,8 +52,10 @@ class CsvAuditReport(StrictModel):
 def _normalize_dtype_family(dtype: str) -> str:
     """Normalize AITER and planner dtype strings into canonical families."""
     raw = dtype.strip().lower()
-    if raw in {"mxfp4", "int4", "fp4", "fp4_e2m1", "a4w4", "awq"}:
+    if raw in {"mxfp4", "fp4", "fp4_e2m1", "a4w4"}:
         return "mxfp4"
+    if raw in {"awq", "awq_int4", "int4", "w4a16"}:
+        return "awq"
     if raw in {
         "fp8",
         "fp8_fnuz",
@@ -71,7 +75,7 @@ def _normalize_dtype_family(dtype: str) -> str:
 
 
 def _load_gemm_csv(csv_path: Path) -> dict[tuple[int, int, int, str], str]:
-    """Load tuned GEMM shapes from an AITER blockscale CSV file."""
+    """Load tuned GEMM shapes from an AITER blockscale/BF16/AWQ CSV file."""
     table: dict[tuple[int, int, int, str], str] = {}
     if not csv_path.is_file():
         return table
@@ -173,7 +177,7 @@ def _write_untuned_csv(entries: Sequence[ShapeAuditEntry], output_path: Path) ->
 
 
 def audit_stack_shapes(
-    config: Dual750BStackConfig,
+    config: HypervisorStackConfig,
     csv_dir: Path,
     batch_sizes: Sequence[int] = (1, 2, 4, 8, 16, 32, 64, 128),
     emit_untuned_csv: Path | None = None,
@@ -184,31 +188,61 @@ def audit_stack_shapes(
 
     a8w8_table = _load_gemm_csv(csv_dir / A8W8_GEMM_CSV)
     a4w4_table = _load_gemm_csv(csv_dir / A4W4_GEMM_CSV)
+    bf16_table = _load_gemm_csv(csv_dir / BF16_GEMM_CSV)
+    awq_table = _load_gemm_csv(csv_dir / AWQ_GEMM_CSV)
     fmoe_table = _load_fmoe_csv(csv_dir / TUNED_FMOE_CSV)
 
     entries: list[ShapeAuditEntry] = []
 
-    for island in config.islands:
-        workload = island.workload
+    for vm in config.vms:
+        workload = vm.workload
         if workload.hidden_size is None:
             continue
 
         hidden = workload.hidden_size
-        tp = island.tp_size
+        tp = vm.tp_size
         inter = workload.intermediate_size or workload.moe_intermediate_size or (2 * hidden)
 
-        if workload.weight_dtype in (WeightDType.MXFP4, WeightDType.INT4):
+        # Route each QuantFormat to its exact AITER tuned GEMM table
+        if workload.weight_dtype == QuantFormat.MXFP4:
             gemm_csv_name = A4W4_GEMM_CSV
             gemm_table = a4w4_table
             dtype_family = "mxfp4"
+        elif workload.weight_dtype in (QuantFormat.AWQ_INT4, QuantFormat.INT4):
+            gemm_csv_name = AWQ_GEMM_CSV
+            gemm_table = awq_table
+            dtype_family = "awq"
+        elif workload.weight_dtype == QuantFormat.BF16:
+            gemm_csv_name = BF16_GEMM_CSV
+            gemm_table = bf16_table
+            dtype_family = "bf16"
         else:
             gemm_csv_name = A8W8_GEMM_CSV
             gemm_table = a8w8_table
-            dtype_family = _normalize_dtype_family(workload.weight_dtype.value)
+            dtype_family = "fp8"
+
+        # Compute exact GQA qkv_proj & o_proj shapes when num_key_value_heads is known
+        if (
+            workload.num_attention_heads is not None
+            and workload.num_key_value_heads is not None
+        ):
+            head_dim = (
+                workload.head_dim
+                if workload.head_dim is not None
+                else max(1, hidden // workload.num_attention_heads)
+            )
+            qkv_out_dim = (
+                workload.num_attention_heads + 2 * workload.num_key_value_heads
+            ) * head_dim
+            qkv_n = max(1, qkv_out_dim // tp)
+            o_proj_k = max(1, (workload.num_attention_heads * head_dim) // tp)
+        else:
+            qkv_n = max(1, (3 * hidden) // tp)
+            o_proj_k = max(1, hidden // tp)
 
         gemm_shapes: tuple[tuple[str, int, int], ...] = (
-            ("qkv_proj", max(1, (3 * hidden) // tp), hidden),
-            ("o_proj", hidden, max(1, hidden // tp)),
+            ("qkv_proj", qkv_n, hidden),
+            ("o_proj", hidden, o_proj_k),
             ("gate_up_proj", max(1, (2 * inter) // tp), hidden),
             ("down_proj", hidden, max(1, inter // tp)),
         )
@@ -223,9 +257,14 @@ def audit_stack_shapes(
         for m_val in batch_sizes:
             for op_name, n_dim, k_dim in gemm_shapes:
                 backend = gemm_table.get((m_val, n_dim, k_dim, dtype_family))
+                # Allow fallback lookup in a4w4_blockscale_tuned_gemm.csv for AWQ when custom csv_dir omits AWQ_GEMM_CSV
+                if backend is None and dtype_family == "awq":
+                    backend = a4w4_table.get((m_val, n_dim, k_dim, "awq")) or a4w4_table.get(
+                        (m_val, n_dim, k_dim, "mxfp4")
+                    )
                 entries.append(
                     ShapeAuditEntry(
-                        island_id=island.island_id,
+                        island_id=vm.vm_id,
                         op_kind="gemm",
                         op_name=op_name,
                         csv_file=gemm_csv_name,
@@ -253,7 +292,7 @@ def audit_stack_shapes(
                 kernel = fmoe_table.get(fmoe_key)
                 entries.append(
                     ShapeAuditEntry(
-                        island_id=island.island_id,
+                        island_id=vm.vm_id,
                         op_kind="fmoe",
                         op_name="fused_moe",
                         csv_file=TUNED_FMOE_CSV,

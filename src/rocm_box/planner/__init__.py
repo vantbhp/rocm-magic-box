@@ -1,12 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Dual-750B XCD Topology Planner contracts, calculator, and emitter."""
+"""AMD Instinct GPU Hypervisor topology planner contracts, calculator, emitter, and mesh exporter."""
 
 from rocm_box.planner.schema import (
     BYTES_PER_GB_DEC,
     BYTES_PER_GIB,
     DEC_GB_TO_GIB,
+    PLAN_SCHEMA_VERSION,
     AcceleratorSKU,
     AIVMSpec,
+    AiVmSpec,
     ComputePartitionMode,
     Diagnostic,
     Dual750BStackConfig,
@@ -24,7 +26,10 @@ from rocm_box.planner.schema import (
     ModelWorkloadSpec,
     PartitionSpec,
     PlanResult,
+    QuantFormat,
     Severity,
+    VmPlanResult,
+    VmStatus,
     WeightDType,
 )
 
@@ -33,7 +38,9 @@ __all__ = [
     "BYTES_PER_GB_DEC",
     "BYTES_PER_GIB",
     "DEC_GB_TO_GIB",
+    "PLAN_SCHEMA_VERSION",
     "AcceleratorSKU",
+    "AiVmSpec",
     "ComputePartitionMode",
     "Diagnostic",
     "Dual750BStackConfig",
@@ -51,6 +58,9 @@ __all__ = [
     "ModelWorkloadSpec",
     "PartitionSpec",
     "PlanResult",
+    "QuantFormat",
     "Severity",
+    "VmPlanResult",
+    "VmStatus",
     "WeightDType",
 ]

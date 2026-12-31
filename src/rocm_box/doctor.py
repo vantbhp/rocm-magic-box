@@ -9,17 +9,17 @@ import re
 import subprocess
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from rocm_box.hardware.profiles import HardwareProfile, get_hardware_profile
+from rocm_box.planner.calculator import _FP8_SCALE_DTYPES, effective_workload_fp8_format
 from rocm_box.planner.schema import (
     ComputePartitionMode,
-    Dual750BStackConfig,
     Fp8Format,
+    HypervisorStackConfig,
     MemoryPartitionMode,
     PartitionSpec,
     StrictModel,
-    WeightDType,
 )
 
 _MOCK_TOPOLOGIES: frozenset[str] = frozenset({"mi300x", "mi325x", "mi350x", "mi355x"})
@@ -27,11 +27,18 @@ _SHARED_JIT_DIRS: frozenset[str] = frozenset(
     {"/tmp", "/tmp/aiter", "/var/tmp/aiter", "/root/.aiter", "/var/cache/aiter"}
 )
 _TRUTHY_VALUES: frozenset[str] = frozenset({"1", "true", "yes", "on"})
-_FP8_DTYPES: frozenset[WeightDType] = frozenset(
-    {WeightDType.FP8, WeightDType.FP8_FNUZ, WeightDType.FP8_OCP, WeightDType.MXFP8}
-)
 _COMPUTE_PART_RE = re.compile(r"\b(SPX|DPX|QPX|CPX)\b", re.IGNORECASE)
 _MEMORY_PART_RE = re.compile(r"\b(NPS1|NPS2|NPS4)\b", re.IGNORECASE)
+_GPU_SECTION_RE = re.compile(r"(?im)(?:^|\n)(?=GPU\s*[\[\(]?\s*\d+)")
+_GPU_INDEX_RE = re.compile(r"(?i)GPU\s*[\[\(]?\s*(\d+)")
+_VALID_COMPUTE_STRS: frozenset[str] = frozenset({"SPX", "DPX", "QPX", "CPX"})
+_VALID_MEMORY_STRS: frozenset[str] = frozenset({"NPS1", "NPS2", "NPS4"})
+_BAD_XGMI_STATES: frozenset[str] = frozenset(
+    {"DOWN", "DISABLED", "DEGRADED", "ERROR", "INACTIVE", "FAULT", "FAILED", "UNHEALTHY"}
+)
+_XGMI_ERROR_KEYS: frozenset[str] = frozenset(
+    {"error_count", "errors", "crc_errors", "xgmi_errors", "replay_count", "err_count", "degraded_links"}
+)
 
 
 class DoctorCheck(StrictModel):
@@ -67,24 +74,255 @@ def _parse_partition_env(raw: str) -> PartitionSpec | None:
         return None
 
 
-def parse_partition_output(raw_text: str) -> PartitionSpec | None:
-    """Parse `amd-smi partition --current` or `rocm-smi` text/JSON output into PartitionSpec."""
-    if not raw_text.strip():
-        return None
-    comp_match = _COMPUTE_PART_RE.search(raw_text)
-    mem_match = _MEMORY_PART_RE.search(raw_text)
+def _extract_mode_from_json_obj(
+    obj: Mapping[str, Any],
+    keys: tuple[str, ...],
+    valid: frozenset[str],
+) -> str | None:
+    for key in keys:
+        val = obj.get(key)
+        if isinstance(val, Mapping):
+            for sub in ("mode", "current", "partition", "type", "value"):
+                sub_val = val.get(sub)
+                if isinstance(sub_val, str) and sub_val.strip().upper() in valid:
+                    return sub_val.strip().upper()
+        elif isinstance(val, str):
+            norm = val.strip().upper()
+            if norm in valid:
+                return norm
+    return None
+
+
+def parse_gpu_partitions(raw_text: str) -> list[tuple[int, PartitionSpec]]:
+    """Parse ALL GPU partitions from `amd-smi partition --current` or `rocm-smi` JSON/text output."""
+    stripped = raw_text.strip()
+    if not stripped:
+        return []
+
+    # 1. Structured JSON parsing (inspects EVERY GPU entry individually)
+    if stripped[0] in "[{":
+        try:
+            payload = json.loads(stripped)
+        except json.JSONDecodeError:
+            payload = None
+        if payload is not None:
+            entries: list[Any] = []
+            if isinstance(payload, list):
+                entries = payload
+            elif isinstance(payload, dict):
+                for key in ("current_partition", "gpu_data", "gpus", "partition", "partitions"):
+                    sub = payload.get(key)
+                    if isinstance(sub, list):
+                        entries = sub
+                        break
+                if not entries and any(
+                    k in payload
+                    for k in ("compute_partition", "accelerator_type", "memory_partition")
+                ):
+                    entries = [payload]
+
+            results: list[tuple[int, PartitionSpec]] = []
+            for idx, item in enumerate(entries):
+                if not isinstance(item, Mapping):
+                    continue
+                gpu_raw = item.get("gpu", item.get("gpu_id", idx))
+                try:
+                    gpu_id = int(gpu_raw)
+                except (TypeError, ValueError):
+                    gpu_id = idx
+                comp_str = _extract_mode_from_json_obj(
+                    item,
+                    ("compute_partition", "accelerator_partition", "accelerator_type", "compute"),
+                    _VALID_COMPUTE_STRS,
+                )
+                mem_str = _extract_mode_from_json_obj(
+                    item,
+                    ("memory_partition", "memory_partition_mode", "memory"),
+                    _VALID_MEMORY_STRS,
+                )
+                if comp_str is None:
+                    continue
+                try:
+                    spec = PartitionSpec(
+                        compute_mode=ComputePartitionMode(comp_str),
+                        memory_mode=(
+                            MemoryPartitionMode(mem_str)
+                            if mem_str is not None
+                            else MemoryPartitionMode.NPS1
+                        ),
+                    )
+                except ValueError:
+                    continue
+                results.append((gpu_id, spec))
+            if results:
+                return results
+
+    # 2. Multi-GPU plain-text parsing: split per GPU[N] section or per tabular row
+    sections = [chunk for chunk in _GPU_SECTION_RE.split(stripped) if chunk.strip()]
+    if len(sections) > 1 or _GPU_INDEX_RE.search(stripped):
+        parsed_sections: list[tuple[int, PartitionSpec]] = []
+        for idx, chunk in enumerate(sections):
+            comp_match = _COMPUTE_PART_RE.search(chunk)
+            if comp_match is None:
+                continue
+            mem_match = _MEMORY_PART_RE.search(chunk)
+            idx_match = _GPU_INDEX_RE.search(chunk)
+            gpu_id = int(idx_match.group(1)) if idx_match is not None else idx
+            try:
+                spec = PartitionSpec(
+                    compute_mode=ComputePartitionMode(comp_match.group(1).upper()),
+                    memory_mode=(
+                        MemoryPartitionMode(mem_match.group(1).upper())
+                        if mem_match is not None
+                        else MemoryPartitionMode.NPS1
+                    ),
+                )
+            except ValueError:
+                continue
+            parsed_sections.append((gpu_id, spec))
+        if parsed_sections:
+            return parsed_sections
+
+    # 3. Line-by-line tabular output (e.g., `amd-smi partition --current` table with 1 row per GPU)
+    row_results: list[tuple[int, PartitionSpec]] = []
+    for line in stripped.splitlines():
+        comp_match = _COMPUTE_PART_RE.search(line)
+        if comp_match is None:
+            continue
+        mem_match = _MEMORY_PART_RE.search(line)
+        lead_match = re.match(r"^\s*(\d+)\b", line)
+        gpu_id = int(lead_match.group(1)) if lead_match is not None else len(row_results)
+        try:
+            spec = PartitionSpec(
+                compute_mode=ComputePartitionMode(comp_match.group(1).upper()),
+                memory_mode=(
+                    MemoryPartitionMode(mem_match.group(1).upper())
+                    if mem_match is not None
+                    else MemoryPartitionMode.NPS1
+                ),
+            )
+        except ValueError:
+            continue
+        row_results.append((gpu_id, spec))
+    if row_results:
+        return row_results
+
+    # 4. Single block fallback
+    comp_match = _COMPUTE_PART_RE.search(stripped)
     if comp_match is None:
-        return None
-    comp = ComputePartitionMode(comp_match.group(1).upper())
-    mem = (
-        MemoryPartitionMode(mem_match.group(1).upper())
-        if mem_match is not None
-        else MemoryPartitionMode.NPS1
-    )
+        return []
+    mem_match = _MEMORY_PART_RE.search(stripped)
     try:
-        return PartitionSpec(compute_mode=comp, memory_mode=mem)
+        spec = PartitionSpec(
+            compute_mode=ComputePartitionMode(comp_match.group(1).upper()),
+            memory_mode=(
+                MemoryPartitionMode(mem_match.group(1).upper())
+                if mem_match is not None
+                else MemoryPartitionMode.NPS1
+            ),
+        )
     except ValueError:
+        return []
+    return [(0, spec)]
+
+
+def parse_partition_output(raw_text: str) -> PartitionSpec | None:
+    """Parse `amd-smi partition --current` or `rocm-smi` output into uniform PartitionSpec.
+
+    Returns None when output is empty/unparseable OR when GPUs disagree (partial drift);
+    call `parse_gpu_partitions()` to inspect per-GPU partition states directly.
+    """
+    per_gpu = parse_gpu_partitions(raw_text)
+    if not per_gpu:
         return None
+    unique_specs = {spec for _, spec in per_gpu}
+    if len(unique_specs) > 1:
+        return None
+    return per_gpu[0][1]
+
+
+def parse_xgmi_metrics_output(raw_text: str) -> tuple[bool, int, list[str]]:
+    """Parse `amd-smi metric --xgmi --json` stdout into (valid_json, gpu_count, issues).
+
+    Detects degraded/down link states and non-zero CRC/XGMI error counters across all GPUs.
+    """
+    stripped = raw_text.strip()
+    if not stripped:
+        return False, 0, ["Empty stdout from amd-smi metric --xgmi --json"]
+    try:
+        payload = json.loads(stripped)
+    except json.JSONDecodeError as exc:
+        return False, 0, [f"Malformed JSON from amd-smi metric --xgmi --json: {exc}"]
+
+    entries: list[Any] = []
+    if isinstance(payload, list):
+        entries = payload
+    elif isinstance(payload, dict):
+        for key in ("gpu_data", "gpus", "xgmi", "metrics"):
+            sub = payload.get(key)
+            if isinstance(sub, list):
+                entries = sub
+                break
+        if not entries:
+            entries = [payload]
+
+    if not entries:
+        return False, 0, ["No GPU entries found in amd-smi metric --xgmi --json"]
+
+    issues: list[str] = []
+
+    def _inspect(node: Any, gpu_label: str, path: str) -> None:
+        if isinstance(node, Mapping):
+            for k, v in node.items():
+                k_low = str(k).strip().lower()
+                sub_path = f"{path}.{k}" if path else str(k)
+
+                if k_low in ("link_status", "status", "state", "link_state"):
+                    if isinstance(v, str) and v.strip().upper() in _BAD_XGMI_STATES:
+                        issues.append(f"{gpu_label} {sub_path}={v!r}")
+                    elif isinstance(v, list):
+                        for idx, elem in enumerate(v):
+                            if isinstance(elem, str) and elem.strip().upper() in _BAD_XGMI_STATES:
+                                issues.append(f"{gpu_label} {sub_path}[{idx}]={elem!r}")
+                            else:
+                                _inspect(elem, gpu_label, f"{sub_path}[{idx}]")
+                        continue
+
+                if k_low in _XGMI_ERROR_KEYS or k_low.endswith("_errors") or k_low.endswith("_error_count"):
+                    if isinstance(v, bool):
+                        continue
+                    if isinstance(v, (int, float)) and v > 0:
+                        issues.append(f"{gpu_label} {sub_path}={v}")
+                        continue
+                    if isinstance(v, Mapping) and isinstance(v.get("value"), (int, float)):
+                        if v["value"] > 0:
+                            issues.append(f"{gpu_label} {sub_path}={v['value']}")
+                        continue
+                    if isinstance(v, list):
+                        for idx, elem in enumerate(v):
+                            if isinstance(elem, (int, float)) and not isinstance(elem, bool) and elem > 0:
+                                issues.append(f"{gpu_label} {sub_path}[{idx}]={elem}")
+                            else:
+                                _inspect(elem, gpu_label, f"{sub_path}[{idx}]")
+                        continue
+
+                _inspect(v, gpu_label, sub_path)
+        elif isinstance(node, list):
+            for idx, elem in enumerate(node):
+                _inspect(elem, gpu_label, f"{path}[{idx}]")
+
+    gpu_count = 0
+    for idx, entry in enumerate(entries):
+        if not isinstance(entry, Mapping):
+            continue
+        gpu_count += 1
+        gpu_id = entry.get("gpu", entry.get("gpu_id", idx))
+        _inspect(entry, f"GPU[{gpu_id}]", "")
+
+    if gpu_count == 0:
+        return False, 0, ["No structured GPU telemetry objects in amd-smi metric --xgmi --json"]
+
+    return True, gpu_count, issues
 
 
 def _probe_live_sku_from_amd_smi() -> HardwareProfile | None:
@@ -113,8 +351,8 @@ def _probe_live_sku_from_amd_smi() -> HardwareProfile | None:
     return None
 
 
-def _probe_live_partition_from_smi() -> tuple[PartitionSpec | None, str | None]:
-    """Query current compute/memory XCD partition via `amd-smi partition` or `rocm-smi`."""
+def _probe_live_partitions_from_smi() -> tuple[list[tuple[int, PartitionSpec]], str | None]:
+    """Query current compute/memory XCD partition for ALL GPUs via `amd-smi` or `rocm-smi`."""
     commands: tuple[tuple[str, list[str]], ...] = (
         ("amd-smi", ["amd-smi", "partition", "--current", "--json"]),
         ("amd-smi", ["amd-smi", "partition", "--current"]),
@@ -133,10 +371,33 @@ def _probe_live_partition_from_smi() -> tuple[PartitionSpec | None, str | None]:
             continue
         if proc.returncode != 0 or not proc.stdout.strip():
             continue
-        parsed = parse_partition_output(proc.stdout)
-        if parsed is not None:
+        parsed = parse_gpu_partitions(proc.stdout)
+        if parsed:
             return parsed, tool_name
-    return None, None
+    return [], None
+
+
+def _format_remediation_partition_cmd(
+    gpu_sel: str,
+    desired: PartitionSpec,
+    observed: PartitionSpec | None,
+) -> str:
+    """Format direction-safe amd-smi set command (NPS first when decreasing, compute first when increasing)."""
+    decreasing = observed is not None and (
+        desired.compute_partitions < observed.compute_partitions
+        or desired.memory_partitions < observed.memory_partitions
+    )
+    if decreasing:
+        return (
+            f"Quiesce GPU workloads and run: "
+            f"sudo amd-smi set --gpu {gpu_sel} --memory-partition {desired.memory_mode.value} && "
+            f"sudo amd-smi set --gpu {gpu_sel} --compute-partition {desired.compute_mode.value}"
+        )
+    return (
+        f"Quiesce GPU workloads and run: "
+        f"sudo amd-smi set --gpu {gpu_sel} --compute-partition {desired.compute_mode.value} && "
+        f"sudo amd-smi set --gpu {gpu_sel} --memory-partition {desired.memory_mode.value}"
+    )
 
 
 def _check_partition_mode(
@@ -144,11 +405,11 @@ def _check_partition_mode(
     mode: Literal["mock", "live"],
     kfd_present: bool,
     profile: HardwareProfile | None,
-    stack_config: Dual750BStackConfig | None,
+    stack_config: HypervisorStackConfig | None,
     env: Mapping[str, str],
     current_partition_override: str | None = None,
 ) -> DoctorCheck:
-    """DOC-01: Verify XCD partition compatibility AND compare live/current host state vs YAML plan."""
+    """DOC-01: Verify XCD partition compatibility AND compare all-GPU host state vs YAML plan."""
     desired_partition: PartitionSpec | None = None
     env_partition_raw = env.get("ROCM_BOX_PARTITION")
 
@@ -169,23 +430,46 @@ def _check_partition_mode(
             memory_mode=MemoryPartitionMode.NPS1,
         )
 
-    # Determine observed host XCD partition state (explicit override > env mock > live smi)
-    observed_partition: PartitionSpec | None = None
+    # Determine observed host XCD partition state across ALL GPUs
+    observed_per_gpu: list[tuple[int, PartitionSpec]] = []
     observed_source: str | None = None
 
     raw_observed = current_partition_override or env.get("ROCM_BOX_MOCK_CURRENT_PARTITION")
     if raw_observed is not None and raw_observed.strip() != "":
-        observed_partition = _parse_partition_env(raw_observed)
-        if observed_partition is None:
+        single_obs = _parse_partition_env(raw_observed)
+        if single_obs is None:
             return DoctorCheck(
                 check_id="DOC-01",
                 status="FAIL",
                 detail=f"Invalid current partition override value: {raw_observed!r}.",
                 remediation="Pass format 'COMPUTE+MEMORY' such as 'SPX+NPS1' or 'CPX+NPS4'.",
             )
+        observed_per_gpu = [(0, single_obs)]
         observed_source = "override"
     elif mode == "live" and kfd_present:
-        observed_partition, observed_source = _probe_live_partition_from_smi()
+        observed_per_gpu, observed_source = _probe_live_partitions_from_smi()
+
+    # Check for partial multi-GPU drift across observed GPUs
+    if observed_per_gpu:
+        unique_observed = {spec for _, spec in observed_per_gpu}
+        if len(unique_observed) > 1:
+            summary = ", ".join(
+                f"GPU{gid}={spec.compute_mode.value}+{spec.memory_mode.value}"
+                for gid, spec in sorted(observed_per_gpu, key=lambda x: x[0])
+            )
+            gpu_sel = "0" if (stack_config is not None and stack_config.physical_gpus == 1) else "all"
+            target_part = desired_partition or PartitionSpec()
+            return DoctorCheck(
+                check_id="DOC-01",
+                status="FAIL",
+                detail=(
+                    f"Partial multi-GPU XCD partition drift detected ({observed_source}): "
+                    f"{summary}."
+                ),
+                remediation=_format_remediation_partition_cmd(gpu_sel, target_part, None),
+            )
+
+    observed_partition: PartitionSpec | None = observed_per_gpu[0][1] if observed_per_gpu else None
 
     if desired_partition is None:
         if observed_partition is not None:
@@ -193,8 +477,9 @@ def _check_partition_mode(
                 check_id="DOC-01",
                 status="PASS",
                 detail=(
-                    f"Detected host XCD partition {observed_partition.compute_mode.value}+"
-                    f"{observed_partition.memory_mode.value} via {observed_source}."
+                    f"Detected uniform host XCD partition {observed_partition.compute_mode.value}+"
+                    f"{observed_partition.memory_mode.value} across {len(observed_per_gpu)} GPU(s) "
+                    f"via {observed_source}."
                 ),
             )
         if not kfd_present:
@@ -204,14 +489,14 @@ def _check_partition_mode(
                 detail="No live /dev/kfd or stack_config supplied; XCD partition mode unverified.",
                 remediation=(
                     "Pass --stack or --mock-topology, or run on ROCm host: "
-                    "amd-smi partition --current"
+                    "amd-smi partition --current --json"
                 ),
             )
         return DoctorCheck(
             check_id="DOC-01",
             status="WARN",
             detail="Live ROCm host detected without stack_config; verify XCD partition via amd-smi.",
-            remediation="Run: amd-smi partition --current",
+            remediation="Run: amd-smi partition --current --json",
         )
 
     # Validate hardware SKU support for desired compute/memory partition
@@ -240,7 +525,7 @@ def _check_partition_mode(
                 ),
             )
 
-    # Detect host XCD partition drift vs YAML requirement (e.g. host in SPX while YAML demands CPX/QPX)
+    # Detect host XCD partition drift vs YAML requirement
     if observed_partition is not None and observed_partition != desired_partition:
         gpu_sel = "0" if (stack_config is not None and stack_config.physical_gpus == 1) else "all"
         stack_label = stack_config.stack_name if stack_config is not None else "target plan"
@@ -253,19 +538,14 @@ def _check_partition_mode(
                 f"({observed_source}), but '{stack_label}' requires "
                 f"{desired_partition.compute_mode.value}+{desired_partition.memory_mode.value}."
             ),
-            remediation=(
-                f"Quiesce GPU workloads and run: "
-                f"sudo amd-smi set --gpu {gpu_sel} --compute-partition "
-                f"{desired_partition.compute_mode.value} && "
-                f"sudo amd-smi set --gpu {gpu_sel} --memory-partition "
-                f"{desired_partition.memory_mode.value}"
+            remediation=_format_remediation_partition_cmd(
+                gpu_sel, desired_partition, observed_partition
             ),
         )
 
     sku_label = profile.sku.value if profile is not None else "target node"
     part_label = f"{desired_partition.compute_mode.value}+{desired_partition.memory_mode.value}"
 
-    # Single-GPU / multi-tenant partitioned configs validly expect CPX / QPX / DPX
     is_multitenant = stack_config is not None and stack_config.physical_gpus == 1
     if is_multitenant:
         slice_info = (
@@ -300,13 +580,16 @@ def _check_partition_mode(
             f"Partition mode {part_label} is supported, but 8-GPU Dual-750B workloads "
             "recommend SPX+NPS1 for full per-GPU HBM visibility."
         ),
-        remediation="Run: sudo amd-smi set --gpu all --compute-partition SPX && sudo amd-smi set --gpu all --memory-partition NPS1",
+        remediation=(
+            "Run: sudo amd-smi set --gpu all --memory-partition NPS1 && "
+            "sudo amd-smi set --gpu all --compute-partition SPX"
+        ),
     )
 
 
 def _check_gpu_isolation(
     env: Mapping[str, str],
-    stack_config: Dual750BStackConfig | None = None,
+    stack_config: HypervisorStackConfig | None = None,
 ) -> DoctorCheck:
     """DOC-02: Verify ROCR_VISIBLE_DEVICES == HIP_VISIBLE_DEVICES and CUDA_VISIBLE_DEVICES unset."""
     cuda_vis = env.get("CUDA_VISIBLE_DEVICES")
@@ -365,7 +648,8 @@ def _check_gpu_isolation(
             ),
         )
 
-    max_dev = stack_config.max_logical_devices if stack_config is not None else 8
+    # Allow up to 64 logical devices (8 physical GPUs x 8 CPX slices) when --stack is omitted.
+    max_dev = stack_config.max_logical_devices if stack_config is not None else 64
     parsed_indices: list[int] = []
     for tok in rocr_tokens:
         try:
@@ -459,7 +743,7 @@ def _check_aiter_jit_dir(
     *,
     mode: Literal["mock", "live"],
     gfx_arch: str,
-    stack_config: Dual750BStackConfig | None,
+    stack_config: HypervisorStackConfig | None,
     env: Mapping[str, str],
 ) -> DoctorCheck:
     """DOC-04: Verify arch-keyed isolated AITER_JIT_DIR per AI VM / island."""
@@ -495,9 +779,9 @@ def _check_aiter_jit_dir(
                 ),
             )
 
-        if stack_config is not None and len(stack_config.islands) > 1:
-            island_tokens = [isl.island_id.lower() for isl in stack_config.islands]
-            if not any(tok in lowered for tok in island_tokens):
+        if stack_config is not None and len(stack_config.vms) > 1:
+            vm_tokens = [vm.vm_id.lower() for vm in stack_config.vms]
+            if not any(tok in lowered for tok in vm_tokens):
                 return DoctorCheck(
                     check_id="DOC-04",
                     status="WARN",
@@ -557,10 +841,14 @@ def _check_aiter_jit_dir(
 def _check_fp8_contract(
     *,
     profile: HardwareProfile | None,
-    stack_config: Dual750BStackConfig | None,
+    stack_config: HypervisorStackConfig | None,
     env: Mapping[str, str],
 ) -> DoctorCheck:
-    """DOC-05: Enforce fnuz_e4m3 on gfx942 vs ocp_e4m3 on gfx950 FP8 format contract."""
+    """DOC-05: Enforce fnuz_e4m3 on gfx942 vs ocp_e4m3 on gfx950 FP8 format contract.
+
+    Reconciled with `calculator.py`: checks only true FP8 E4M3 family dtypes
+    (`_FP8_SCALE_DTYPES`; MXFP4 uses E8M0 power-of-2 block scales, not FP8 E4M3).
+    """
     if profile is None:
         return DoctorCheck(
             check_id="DOC-05",
@@ -578,15 +866,15 @@ def _check_fp8_contract(
             mismatches.append(f"{env_key}={raw} (expected {expected.value})")
 
     if stack_config is not None:
-        for island in stack_config.islands:
-            workload = island.workload
-            uses_fp8 = workload.weight_dtype in _FP8_DTYPES or (
-                workload.engram is not None and workload.engram.dtype in _FP8_DTYPES
+        for vm in stack_config.vms:
+            workload = vm.workload
+            uses_fp8 = workload.weight_dtype in _FP8_SCALE_DTYPES or (
+                workload.engram is not None and workload.engram.dtype in _FP8_SCALE_DTYPES
             )
-            if uses_fp8 and workload.fp8_format != expected:
+            eff_fmt = effective_workload_fp8_format(vm)
+            if uses_fp8 and eff_fmt != expected:
                 mismatches.append(
-                    f"{island.island_id} workload.fp8_format={workload.fp8_format.value} "
-                    f"(expected {expected.value})"
+                    f"{vm.vm_id} workload.fp8_format={eff_fmt.value} (expected {expected.value})"
                 )
 
     if mismatches:
@@ -616,7 +904,7 @@ def _check_fp8_contract(
 
 def _check_debug_serialization(
     *,
-    stack_config: Dual750BStackConfig | None,
+    stack_config: HypervisorStackConfig | None,
     env: Mapping[str, str],
 ) -> DoctorCheck:
     """DOC-06: Ban debug serialization/legacy env flags and check SGLANG_USE_AITER_AR=1."""
@@ -638,8 +926,14 @@ def _check_debug_serialization(
     if legacy_fa != "":
         violations.append(f"ROCM_USE_FLASH_ATTN={legacy_fa!r}")
 
+    # Only fail SGLANG_USE_AITER=0 when stack requires AITER (or no stack was provided).
+    stack_uses_aiter = stack_config is None or any(
+        vm.attention_backend == "aiter"
+        or (vm.role != "embedding" and vm.moe_runner_backend == "aiter")
+        for vm in stack_config.vms
+    )
     use_aiter = (env.get("SGLANG_USE_AITER") or "").strip()
-    if use_aiter == "0":
+    if use_aiter == "0" and stack_uses_aiter:
         violations.append("SGLANG_USE_AITER='0'")
 
     if violations:
@@ -681,44 +975,52 @@ def _check_debug_serialization(
 
 
 def _check_aiter_attention_preconditions(
-    stack_config: Dual750BStackConfig | None,
+    stack_config: HypervisorStackConfig | None,
 ) -> DoctorCheck:
-    """DOC-07: Check AITER attention page_size in (1, 16) and heads_per_gpu % 16 == 0."""
+    """DOC-07: Check AITER attention page_size in (1, 16) and MLA heads_per_gpu % 16 == 0."""
     if stack_config is None:
         return DoctorCheck(
             check_id="DOC-07",
             status="PASS",
             detail=(
                 "No stack_config supplied; AITER attention contract enforces page_size in {1, 16} "
-                "and heads_per_gpu % 16 == 0."
+                "and heads_per_gpu % 16 == 0 for MLA workloads."
             ),
         )
 
     failures: list[str] = []
-    triton_islands: list[str] = []
+    warnings: list[str] = []
+    triton_decoder_vms: list[str] = []
 
-    for island in stack_config.islands:
-        if island.attention_backend != "aiter":
-            triton_islands.append(island.island_id)
+    for vm in stack_config.vms:
+        # Encoder / embedding models (e.g. bge-m3) validly use triton / non-MLA attention.
+        if vm.role == "embedding":
             continue
-        if island.page_size not in (1, 16):
-            failures.append(
-                f"{island.island_id}: page_size={island.page_size} not in (1, 16)"
-            )
-        num_heads = island.workload.num_attention_heads
+        if vm.attention_backend != "aiter":
+            triton_decoder_vms.append(vm.vm_id)
+            continue
+        if vm.page_size not in (1, 16):
+            failures.append(f"{vm.vm_id}: page_size={vm.page_size} not in (1, 16)")
+        num_heads = vm.workload.num_attention_heads
         if num_heads is not None:
-            if num_heads % island.tp_size != 0:
+            if num_heads % vm.tp_size != 0:
                 failures.append(
-                    f"{island.island_id}: num_attention_heads={num_heads} not divisible by "
-                    f"tp_size={island.tp_size}"
+                    f"{vm.vm_id}: num_attention_heads={num_heads} not divisible by "
+                    f"tp_size={vm.tp_size}"
                 )
             else:
-                heads_per_gpu = num_heads // island.tp_size
+                heads_per_gpu = num_heads // vm.tp_size
                 if heads_per_gpu % 16 != 0:
-                    failures.append(
-                        f"{island.island_id}: heads_per_gpu={heads_per_gpu} "
-                        f"({num_heads}/{island.tp_size}) is not a multiple of 16"
-                    )
+                    if vm.workload.kv_is_mla_replicated_under_tp:
+                        failures.append(
+                            f"{vm.vm_id}: MLA heads_per_gpu={heads_per_gpu} "
+                            f"({num_heads}/{vm.tp_size}) is not a multiple of 16"
+                        )
+                    else:
+                        warnings.append(
+                            f"{vm.vm_id}: non-MLA heads_per_gpu={heads_per_gpu} "
+                            f"({num_heads}/{vm.tp_size}) is not a multiple of 16"
+                        )
 
     if failures:
         return DoctorCheck(
@@ -730,24 +1032,26 @@ def _check_aiter_attention_preconditions(
             ),
         )
 
-    if triton_islands:
+    if warnings or triton_decoder_vms:
+        parts: list[str] = list(warnings)
+        if triton_decoder_vms:
+            parts.append(
+                "Decoder VM/Island(s) configured with triton attention backend instead of aiter: "
+                + ", ".join(triton_decoder_vms)
+            )
         return DoctorCheck(
             check_id="DOC-07",
             status="WARN",
-            detail=(
-                "VM/Island(s) configured with triton attention backend instead of aiter: "
-                + ", ".join(triton_islands)
-                + "."
-            ),
-            remediation="Switch attention_backend to 'aiter' with page_size in (1, 16).",
+            detail="; ".join(parts) + ".",
+            remediation="Use attention_backend='aiter' with page_size in (1, 16) for decoder LLMs.",
         )
 
     return DoctorCheck(
         check_id="DOC-07",
         status="PASS",
         detail=(
-            f"All {len(stack_config.islands)} VM/island(s) satisfy AITER attention preconditions "
-            "(page_size in {1, 16}, heads_per_gpu % 16 == 0)."
+            f"All {len(stack_config.vms)} VM/island(s) satisfy AITER attention preconditions "
+            "(page_size in {1, 16}, heads_per_gpu % 16 == 0 for AITER MLA)."
         ),
     )
 
@@ -759,7 +1063,7 @@ def _check_xgmi_links(
     profile: HardwareProfile | None,
     env: Mapping[str, str],
 ) -> DoctorCheck:
-    """DOC-08: Verify xGMI intra-island full-mesh link health (7 links/GPU, 0 degraded)."""
+    """DOC-08: Verify xGMI intra-island full-mesh link health (7 links/GPU, 0 degraded/CRC errors)."""
     if mode == "mock" and profile is not None:
         raw_degraded = env.get("ROCM_BOX_MOCK_XGMI_DEGRADED", "0").strip()
         try:
@@ -773,7 +1077,7 @@ def _check_xgmi_links(
                 detail=(
                     f"Mock topology reports {degraded} degraded xGMI link(s) on {profile.sku.value}."
                 ),
-                remediation="Inspect physical OAM/UBB xGMI link training with: amd-smi metric --xgmi",
+                remediation="Inspect physical OAM/UBB xGMI link training with: amd-smi metric --xgmi --json",
             )
         return DoctorCheck(
             check_id="DOC-08",
@@ -791,7 +1095,7 @@ def _check_xgmi_links(
             check_id="DOC-08",
             status="WARN",
             detail="Cannot probe live xGMI links without /dev/kfd device.",
-            remediation="Run on AMD Instinct ROCm host with: amd-smi metric --xgmi",
+            remediation="Run on AMD Instinct ROCm host with: amd-smi metric --xgmi --json",
         )
 
     try:
@@ -814,20 +1118,44 @@ def _check_xgmi_links(
         return DoctorCheck(
             check_id="DOC-08",
             status="WARN",
-            detail=f"amd-smi metric --xgmi exited with code {proc.returncode}.",
+            detail=f"amd-smi metric --xgmi --json exited with code {proc.returncode}.",
             remediation="Verify xGMI fabric health via: amd-smi topology --access",
+        )
+
+    valid_json, gpu_count, issues = parse_xgmi_metrics_output(proc.stdout)
+    if not valid_json:
+        return DoctorCheck(
+            check_id="DOC-08",
+            status="WARN",
+            detail="Unable to parse amd-smi xGMI telemetry JSON: " + "; ".join(issues) + ".",
+            remediation="Inspect raw output of: amd-smi metric --xgmi --json",
+        )
+
+    if issues:
+        return DoctorCheck(
+            check_id="DOC-08",
+            status="FAIL",
+            detail=(
+                f"Degraded xGMI link(s) or CRC errors detected across {gpu_count} GPU(s): "
+                + "; ".join(issues[:8])
+                + "."
+            ),
+            remediation="Inspect physical OAM/UBB xGMI link health via: amd-smi metric --xgmi --json",
         )
 
     return DoctorCheck(
         check_id="DOC-08",
         status="PASS",
-        detail="amd-smi xGMI telemetry query succeeded with zero reported errors.",
+        detail=(
+            f"amd-smi xGMI telemetry verified across {gpu_count} GPU(s): "
+            "0 degraded/down links and 0 CRC/XGMI errors."
+        ),
     )
 
 
 def run_doctor(
     mock_topology: str | None = None,
-    stack_config: Dual750BStackConfig | None = None,
+    stack_config: HypervisorStackConfig | None = None,
     env: Mapping[str, str] | None = None,
     current_partition: str | None = None,
 ) -> DoctorReport:

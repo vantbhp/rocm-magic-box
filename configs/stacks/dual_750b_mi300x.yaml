@@ -35,7 +35,7 @@ islands:
       checkpoint_provenance: official
       backbone_params_b: 552.0
       weight_dtype: mxfp4
-      fp8_format: ocp_e4m3
+      fp8_format: fnuz_e4m3
       checkpoint_size_gb_override: 510.3
       kv_bytes_per_token: 890.0
       kv_is_mla_replicated_under_tp: true
@@ -74,7 +74,7 @@ islands:
       checkpoint_provenance: community_mxfp4
       backbone_params_b: 750.0
       weight_dtype: mxfp4
-      fp8_format: ocp_e4m3
+      fp8_format: fnuz_e4m3
       checkpoint_size_gb_override: 443.0
       kv_bytes_per_token: 32768.0
       kv_is_mla_replicated_under_tp: false
