@@ -30,6 +30,10 @@ RUN apt-get update \
         libgcc-14-dev \
         libdrm-amdgpu1 \
         libdrm-dev \
+        libxml2 \
+        libzstd1 \
+        zlib1g \
+        libtinfo6 \
     && install -d -m 0755 /etc/apt/keyrings \
     && curl -fsSL https://repo.radeon.com/rocm/rocm.gpg.key \
         | gpg --dearmor -o /etc/apt/keyrings/rocm.gpg \
