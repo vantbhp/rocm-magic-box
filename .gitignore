@@ -1,0 +1,28 @@
+# Byte-compiled / Python caches
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+dist/
+
+# Build outputs & Gate 1 reports
+build/
+reports/
+*.hsaco
+*.asm
+*.notes.txt
+*.so
+*.dylib
+*.o
+
+# OS / Editor
+.DS_Store
+.vscode/
+.idea/
+.env
+.env.*

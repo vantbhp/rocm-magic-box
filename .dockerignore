@@ -1,0 +1,16 @@
+.git
+.github
+.venv
+build
+reports
+__pycache__
+.pytest_cache
+.mypy_cache
+.ruff_cache
+*.pyc
+*.hsaco
+*.asm
+*.notes.txt
+*.so
+*.dylib
+.DS_Store

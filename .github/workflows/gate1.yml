@@ -1,0 +1,74 @@
+# SPDX-License-Identifier: Apache-2.0
+name: Gate-1 Offline ROCm CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  gate1-offline-rocm:
+    name: ROCm 7.2.4 Offline Cross-Compile & ISA Audit (gfx942 / gfx950)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Reclaim runner disk space for ROCm toolchain layer
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /usr/share/swift
+          docker image prune -af || true
+          df -h
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Build offline ROCm 7.2.4 verification container
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: docker/Dockerfile.rocm-offline
+          platforms: linux/amd64
+          load: true
+          tags: rocm-magic-box:rocm-offline
+          cache-from: type=gha,scope=rocm-offline-7.2.4
+          cache-to: type=gha,mode=min,scope=rocm-offline-7.2.4
+
+      - name: Run Gate-1 offline verification suite (CPU-only, zero /dev/kfd)
+        run: |
+          docker run --rm --platform linux/amd64 \
+            -v "${{ github.workspace }}:/workspace" \
+            -w /workspace \
+            -e CI=true \
+            -e GIT_SHA="${{ github.sha }}" \
+            rocm-magic-box:rocm-offline \
+            bash ./scripts/run_gate1.sh
+
+      - name: Publish Gate-1 summary to GitHub Step Summary
+        if: always()
+        run: |
+          if [ -f reports/gate1_summary.md ]; then
+            cat reports/gate1_summary.md >> "$GITHUB_STEP_SUMMARY"
+          else
+            printf '### Gate-1 Summary Unavailable\n\nContainer exited before Stage 7 emitted `reports/gate1_summary.md`.\n' >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload Gate-1 reports and compiled HSACO artifacts
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: gate1-rocm-7.2.4-artifacts
+          if-no-files-found: warn
+          path: |
+            reports/gate1_report.json
+            reports/gate1_summary.md
+            reports/pytest_junit.xml
+            reports/isa_audit_*.json
+            build/*.hsaco
+            build/*.asm
+            build/*.notes.txt

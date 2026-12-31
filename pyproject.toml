@@ -1,0 +1,77 @@
+# SPDX-License-Identifier: Apache-2.0
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "rocm-magic-box"
+version = "0.1.0"
+description = "Dual-750B XCD Topology Planner, Surgical SGLang/AITER Patch Kit & Offline Gate-1 Verifier for AMD Instinct (gfx942 / gfx950)"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.11,<3.14"
+authors = [{ name = "Flamo / rocm-magic-box Contributors" }]
+keywords = [
+  "amd-instinct",
+  "rocm",
+  "gfx942",
+  "gfx950",
+  "cdna3",
+  "cdna4",
+  "sglang",
+  "aiter",
+  "mxfp4",
+  "llm-inference",
+]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "License :: OSI Approved :: Apache Software License",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+
+dependencies = [
+  "pydantic>=2.9.0,<3.0.0",
+  "pyyaml>=6.0.2,<7.0.0",
+  "numpy>=2.0.0,<3.0.0",
+  "typer>=0.12.0",
+  "rich>=13.7.0",
+]
+
+[project.optional-dependencies]
+dev = [
+  "pytest>=8.3.0",
+  "ruff>=0.8.0",
+  "mypy>=1.13.0",
+  "types-PyYAML>=6.0.12",
+]
+
+[project.scripts]
+rocm-box = "rocm_box.cli:app"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/rocm_box"]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+src = ["src", "scripts", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+ignore = ["E501", "B008"]
+
+[tool.mypy]
+python_version = "3.11"
+strict = true
+warn_unused_ignores = true
+mypy_path = ["src"]
+exclude = ["build/", "reports/"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+  "rocm_offline_docker: requires compiled .hsaco artifacts from ROCm 7.2.4 offline container",
+  "gate2_silicon: requires physical AMD Instinct MI300X/MI325X/MI355X hardware",
+]

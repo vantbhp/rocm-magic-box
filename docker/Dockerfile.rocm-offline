@@ -1,0 +1,110 @@
+# SPDX-License-Identifier: Apache-2.0
+# Offline ROCm 7.2.4 cross-compilation & Gate-1 verification image.
+# Requires ZERO physical GPU and ZERO /dev/kfd at build time or runtime.
+
+FROM public.ecr.aws/ubuntu/ubuntu:24.04
+
+ARG ROCM_VERSION=7.2.4
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    ROCM_PATH=/opt/rocm \
+    VIRTUAL_ENV=/opt/venv \
+    PATH=/opt/venv/bin:/opt/rocm/bin:/opt/rocm/lib/llvm/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+# 1. Minimal OS dependencies + ROCm 7.2.4 APT repository + minimal offline compiler packages
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        ca-certificates \
+        curl \
+        gnupg \
+        file \
+        git \
+        python3 \
+        python3-venv \
+        libc6-dev \
+        libstdc++-14-dev \
+        libgcc-14-dev \
+        libdrm-amdgpu1 \
+        libdrm-dev \
+    && install -d -m 0755 /etc/apt/keyrings \
+    && curl -fsSL https://repo.radeon.com/rocm/rocm.gpg.key \
+        | gpg --dearmor -o /etc/apt/keyrings/rocm.gpg \
+    && chmod 644 /etc/apt/keyrings/rocm.gpg \
+    && printf 'deb [arch=amd64 signed-by=/etc/apt/keyrings/rocm.gpg] https://repo.radeon.com/rocm/apt/%s/ noble main\n' \
+        "${ROCM_VERSION}" > /etc/apt/sources.list.d/rocm.list \
+    && printf 'Package: *\nPin: release o=repo.radeon.com\nPin-Priority: 600\n' \
+        > /etc/apt/preferences.d/rocm-pin-600 \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends \
+        rocm-llvm \
+        hip-dev \
+        rocm-device-libs \
+        comgr \
+    && mkdir -p /opt/rocm/bin \
+    && printf 'gfx942\ngfx950\n' > /opt/rocm/bin/target.lst \
+    && rm -rf /var/lib/apt/lists/* /tmp/* /var/tmp/*
+
+# 2. Python Gate-1 verification virtualenv
+COPY docker/requirements-gate1.txt /tmp/requirements-gate1.txt
+RUN python3 -m venv /opt/venv \
+    && /opt/venv/bin/pip install --no-cache-dir --upgrade pip \
+    && /opt/venv/bin/pip install --no-cache-dir -r /tmp/requirements-gate1.txt \
+    && rm -f /tmp/requirements-gate1.txt
+
+# 3. Build-time CPU-only offline smoke verification (ZERO GPU / ZERO /dev/kfd)
+#    (a) Verify HIP device-only compilation to gfx942 & gfx950 HSACO + ELF notes + ISA disasm
+#    (b) Verify host C++20 shared library compilation with clang++ + lld for cpu_parity_bridge.cpp
+RUN set -euo pipefail \
+    && test ! -e /dev/kfd \
+    && cat <<'EOF' > /tmp/rmb_smoke_kernel.hip
+#include <hip/hip_runtime.h>
+extern "C" __global__ void rmb_smoke_add(const float* in_buf, float* out_buf, int n) {
+    int idx = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+    if (idx < n) {
+        out_buf[idx] = in_buf[idx] + 1.0f;
+    }
+}
+EOF
+    && for arch in gfx942 gfx950; do \
+        /opt/rocm/lib/llvm/bin/amdclang++ \
+            -x hip \
+            --offload-device-only \
+            --no-gpu-bundle-output \
+            --offload-arch="${arch}" \
+            -O3 \
+            --rocm-path=/opt/rocm \
+            /tmp/rmb_smoke_kernel.hip \
+            -o "/tmp/rmb_smoke_${arch}.hsaco"; \
+        /opt/rocm/lib/llvm/bin/llvm-readobj --notes "/tmp/rmb_smoke_${arch}.hsaco" \
+            | grep -q "amdhsa.kernels"; \
+        /opt/rocm/lib/llvm/bin/llvm-objdump -d --mcpu="${arch}" "/tmp/rmb_smoke_${arch}.hsaco" \
+            | grep -q "s_endpgm"; \
+    done \
+    && cat <<'EOF' > /tmp/rmb_smoke_host.cpp
+#include <cmath>
+extern "C" float rmb_host_smoke_fma(float a, float b, float c) {
+    return std::fmaf(a, b, c);
+}
+EOF
+    && /opt/rocm/lib/llvm/bin/clang++ \
+        -x c++ \
+        -std=c++20 \
+        -O2 \
+        -ffp-contract=off \
+        -fno-fast-math \
+        -shared \
+        -fPIC \
+        -fuse-ld=lld \
+        /tmp/rmb_smoke_host.cpp \
+        -o /tmp/librmb_smoke_host.so \
+    && /opt/venv/bin/python -c "\
+import ctypes; \
+lib = ctypes.CDLL('/tmp/librmb_smoke_host.so'); \
+lib.rmb_host_smoke_fma.argtypes = [ctypes.c_float, ctypes.c_float, ctypes.c_float]; \
+lib.rmb_host_smoke_fma.restype = ctypes.c_float; \
+assert lib.rmb_host_smoke_fma(2.0, 3.0, 1.0) == 7.0" \
+    && rm -f /tmp/rmb_smoke_kernel.hip /tmp/rmb_smoke_gfx942.hsaco /tmp/rmb_smoke_gfx950.hsaco \
+             /tmp/rmb_smoke_host.cpp /tmp/librmb_smoke_host.so
+
+WORKDIR /workspace
+CMD ["bash", "./scripts/run_gate1.sh"]

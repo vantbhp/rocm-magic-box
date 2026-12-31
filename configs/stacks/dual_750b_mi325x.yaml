@@ -1,0 +1,92 @@
+# SPDX-License-Identifier: Apache-2.0
+# Dual-750B native CDNA3 FP8 preset for 8x AMD Instinct MI325X (gfx942 / CDNA3, 256 GiB/GPU).
+# Island A runs FP8-upcast MoE + HBM-resident Engram (717.19 GiB); Island B runs official GLM-5.4-FP8.
+
+stack_name: dual-750b-mi325x
+sku: MI325X
+partition:
+  compute_mode: SPX
+  memory_mode: NPS1
+isolation_mode: hard
+aiter_jit_root: /var/cache/aiter
+rccl_msccl_enable: false
+use_aiter_custom_ar: true
+hsa_no_scratch_reclaim: true
+gpu_max_hw_queues: 2
+
+islands:
+  - island_id: island_a
+    name: DeepSeek-V4.1-Flash-1214 (FP8-Upcast Native CDNA3)
+    gpu_indices: [0, 1, 2, 3]
+    numa_node: 0
+    http_port: 30000
+    master_port: 29500
+    tp_size: 4
+    ep_size: 1
+    enable_dp_attention: false
+    attention_backend: aiter
+    moe_runner_backend: aiter
+    page_size: 16
+    cuda_graph_max_bs: 128
+    use_patch: true
+    workload:
+      model_id: deepseek-v4.1-flash-1214-fp8
+      hf_repo: deepseek-ai/DeepSeek-V4.1-Flash-1214
+      checkpoint_provenance: fp8_upcast_cdna3
+      backbone_params_b: 552.0
+      weight_dtype: fp8
+      fp8_format: fnuz_e4m3
+      kv_bytes_per_token: 890.0
+      kv_is_mla_replicated_under_tp: true
+      target_context_tokens: 131072
+      engram:
+        params_b: 196.0
+        dtype: fp8
+        placement: hbm_full
+        hbm_cache_gib: 0.0
+        shard_mode: column
+        ngram_orders: [2, 3, 4]
+        included_in_checkpoint_override: false
+      hidden_size: 5120
+      moe_intermediate_size: 2048
+      num_attention_heads: 64
+      num_experts: 384
+      top_k: 6
+
+  - island_id: island_b
+    name: GLM-5.4-FP8 (Official Native CDNA3)
+    gpu_indices: [4, 5, 6, 7]
+    numa_node: 1
+    http_port: 30001
+    master_port: 29501
+    tp_size: 4
+    ep_size: 1
+    enable_dp_attention: false
+    attention_backend: aiter
+    moe_runner_backend: aiter
+    page_size: 16
+    cuda_graph_max_bs: 128
+    use_patch: true
+    workload:
+      model_id: glm-5.4-fp8
+      hf_repo: zai-org/GLM-5.4-FP8
+      checkpoint_provenance: official
+      backbone_params_b: 750.0
+      weight_dtype: fp8
+      fp8_format: fnuz_e4m3
+      checkpoint_size_gb_override: 757.0
+      kv_bytes_per_token: 32768.0
+      kv_is_mla_replicated_under_tp: false
+      target_context_tokens: 131072
+      loop_spec:
+        prelude_layers: 26
+        loop_layers: 28
+        loop_iterations: 2
+        coda_layers: 24
+        reuse_sparse_kv_indices: true
+        loop_swa_window_tokens: 128
+      hidden_size: 6144
+      moe_intermediate_size: 2048
+      num_attention_heads: 64
+      num_experts: 256
+      top_k: 8

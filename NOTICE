@@ -1,0 +1,16 @@
+rocm-magic-box
+Copyright 2026 Flamo / rocm-magic-box Contributors
+
+This product is licensed under the Apache License, Version 2.0.
+Clean-room open-source multi-model agentic inference toolkit for AMD Instinct
+accelerators (CDNA 3 gfx942 and CDNA 4 gfx950).
+
+Trademark Notice:
+AMD, the AMD Arrow logo, Instinct, ROCm, CDNA, Infinity Fabric, and combinations
+thereof are trademarks of Advanced Micro Devices, Inc. Other product names used
+in this repository are for identification purposes only and may be trademarks of
+their respective companies.
+
+Disclaimer:
+rocm-magic-box is an independent open-source project and is not affiliated with,
+endorsed by, or certified by Advanced Micro Devices, Inc.
