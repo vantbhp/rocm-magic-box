@@ -81,9 +81,11 @@ RUN bash -euo pipefail -c '\
             /tmp/rmb_smoke_kernel.hip \
             -o "/tmp/rmb_smoke_${arch}.hsaco"; \
         /opt/rocm/lib/llvm/bin/llvm-readobj --notes "/tmp/rmb_smoke_${arch}.hsaco" \
-            | grep -q "amdhsa.kernels"; \
+            > "/tmp/rmb_smoke_${arch}.notes"; \
+        grep -q "amdhsa.kernels" "/tmp/rmb_smoke_${arch}.notes"; \
         /opt/rocm/lib/llvm/bin/llvm-objdump -d --mcpu="${arch}" "/tmp/rmb_smoke_${arch}.hsaco" \
-            | grep -q "s_endpgm"; \
+            > "/tmp/rmb_smoke_${arch}.asm"; \
+        grep -q "s_endpgm" "/tmp/rmb_smoke_${arch}.asm"; \
     done \
     && printf "%s\n" \
         "#include <cmath>" \
@@ -101,7 +103,7 @@ RUN bash -euo pipefail -c '\
         /tmp/rmb_smoke_host.cpp \
         -o /tmp/librmb_smoke_host.so \
     && /opt/venv/bin/python -c "import ctypes; lib = ctypes.CDLL(\"/tmp/librmb_smoke_host.so\"); lib.rmb_host_smoke_fma.argtypes = [ctypes.c_float, ctypes.c_float, ctypes.c_float]; lib.rmb_host_smoke_fma.restype = ctypes.c_float; assert lib.rmb_host_smoke_fma(2.0, 3.0, 1.0) == 7.0" \
-    && rm -f /tmp/rmb_smoke_kernel.hip /tmp/rmb_smoke_gfx942.hsaco /tmp/rmb_smoke_gfx950.hsaco \
+    && rm -f /tmp/rmb_smoke_kernel.hip /tmp/rmb_smoke_*.hsaco /tmp/rmb_smoke_*.notes /tmp/rmb_smoke_*.asm \
              /tmp/rmb_smoke_host.cpp /tmp/librmb_smoke_host.so'
 
 WORKDIR /workspace
