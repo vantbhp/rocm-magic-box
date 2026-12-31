@@ -66,6 +66,26 @@ class HardwareProfile(BaseModel):
         """Direct 1-hop xGMI bidirectional bandwidth per GPU inside a 4-GPU K4 sub-mesh."""
         return 3.0 * self.xgmi_bidir_gbps_per_link
 
+    def logical_devices_per_gpu(self, compute_mode: ComputePartitionMode) -> int:
+        """Number of logical GPU devices exposed per physical card under compute_mode."""
+        return {"SPX": 1, "DPX": 2, "QPX": 4, "CPX": 8}[compute_mode.value]
+
+    def xcds_per_slice(self, compute_mode: ComputePartitionMode) -> int:
+        """Number of physical XCDs per logical slice (8 XCDs/GPU across MI300X/MI325X/MI355X)."""
+        return self.xcd_count // self.logical_devices_per_gpu(compute_mode)
+
+    def slice_hbm_gib(self, compute_mode: ComputePartitionMode) -> float:
+        """HBM capacity (binary GiB) allocated to each logical GPU slice under compute_mode."""
+        return self.hbm_gib_per_gpu / float(self.logical_devices_per_gpu(compute_mode))
+
+    def total_logical_devices(
+        self,
+        physical_gpus: int,
+        compute_mode: ComputePartitionMode,
+    ) -> int:
+        """Total logical GPU slices across `physical_gpus` cards under `compute_mode`."""
+        return physical_gpus * self.logical_devices_per_gpu(compute_mode)
+
 
 class ReferenceBaseline(BaseModel):
     """Published datasheet capacity baseline for non-AMD reference accelerators."""

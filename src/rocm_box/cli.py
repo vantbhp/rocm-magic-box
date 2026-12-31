@@ -31,8 +31,8 @@ from rocm_box.verifier.isa_auditor import HsacoAuditReport, audit_hsaco
 app = typer.Typer(
     name="rocm-box",
     help=(
-        "Dual-750B XCD Topology Planner, AITER Fallback Guard, Hardware Doctor & "
-        "Offline ISA Auditor for AMD Instinct (gfx942 / gfx950)."
+        "VMware for AI Inference — GPU Hypervisor Planner (SPX/DPX/QPX/CPX), "
+        "AITER Fallback Guard, Hardware Doctor & Offline ISA Auditor for AMD Instinct (gfx942 / gfx950)."
     ),
     no_args_is_help=True,
 )
@@ -122,25 +122,26 @@ def _render_plan(plan: PlanResult) -> None:
         f"{plan.recommended_partition.compute_mode.value}+"
         f"{plan.recommended_partition.memory_mode.value}"
     )
-    overall = "FEASIBLE" if plan.feasible else "OOM / INFEASIBLE"
+    overall = "FEASIBLE" if plan.feasible else "INFEASIBLE / OOM"
     header = (
         f"[bold]Stack:[/bold] {plan.stack_name}  |  "
-        f"[bold]SKU:[/bold] {plan.sku.value} ({plan.gfx_arch.value})  |  "
-        f"[bold]Partition:[/bold] {part_str} (recommended: {rec_part_str})  |  "
-        f"[bold]Isolation:[/bold] {plan.isolation_mode.value}  |  "
+        f"[bold]Topology:[/bold] {plan.deployment_topology} ({plan.physical_gpus}x {plan.sku.value} / {plan.gfx_arch.value})  |  "
+        f"[bold]Partition:[/bold] {part_str} (rec: {rec_part_str})  |  "
+        f"[bold]XCDs:[/bold] {plan.allocated_xcds}/{plan.total_xcds} "
+        f"({plan.allocated_logical_devices}/{plan.total_logical_devices} slices @ {plan.slice_hbm_gib:.1f} GiB)  |  "
         f"[bold]Overall:[/bold] {_status_style(overall)}"
     )
-    console.print(Panel(header, title="rocm-box Dual-750B Topology Plan", expand=False))
+    console.print(Panel(header, title="rocm-box GPU Hypervisor Plan", expand=False))
 
     table = Table(show_header=True, header_style="bold")
-    table.add_column("Island")
-    table.add_column("GPUs / NUMA")
+    table.add_column("AI VM / Island")
+    table.add_column("Quant / Role")
+    table.add_column("Slices (XCDs)")
     table.add_column("HBM (GiB / GB)", justify="right")
     table.add_column("Weights (GiB / GB)", justify="right")
     table.add_column("Pre-KV %", justify="right")
     table.add_column("Avail KV (GiB)", justify="right")
     table.add_column("Max KV Tokens", justify="right")
-    table.add_column("xGMI BW/GPU", justify="right")
     table.add_column("Status")
 
     for isl in plan.islands:
@@ -151,13 +152,13 @@ def _render_plan(plan: PlanResult) -> None:
             weight_note += f"\n(+{isl.engram_host_ram_gib:.1f} GiB host)"
         table.add_row(
             f"{isl.island_id}\n{isl.name}",
-            f"[{gpu_str}] / N{isl.numa_node}",
+            f"{isl.weight_dtype.value}\n({isl.role})",
+            f"[{gpu_str}] ({isl.xcd_slices_allocated} XCD, N{isl.numa_node})",
             f"{isl.total_hbm_gib:.1f} / {total_gb_dec:.1f}",
             weight_note,
             f"{isl.pre_kv_utilization_pct:.1f}%",
             f"{isl.available_kv_gib:.1f}",
             f"{isl.max_kv_tokens:,}",
-            f"{isl.intra_island_xgmi_bidir_gbps_per_gpu:.1f} GB/s",
             _status_style(isl.status.value),
         )
 
@@ -193,7 +194,7 @@ def _has_strict_plan_warnings(plan: PlanResult) -> bool:
 def _is_plan_oom(plan: PlanResult) -> bool:
     if not plan.feasible:
         return True
-    return any(isl.status == IslandStatus.OOM for isl in plan.islands)
+    return any(isl.status in (IslandStatus.OOM, IslandStatus.INCOMPATIBLE) for isl in plan.islands)
 
 
 @app.command("plan")
@@ -637,7 +638,7 @@ def doctor_cmd(
         str | None,
         typer.Option(
             "--mock-topology",
-            help="Simulate an 8-GPU AMD Instinct topology (mi300x|mi325x|mi350x|mi355x).",
+            help="Simulate an AMD Instinct topology (mi300x|mi325x|mi350x|mi355x).",
         ),
     ] = None,
     stack: Annotated[
@@ -646,7 +647,14 @@ def doctor_cmd(
             "--stack",
             exists=True,
             readable=True,
-            help="Optional stack YAML to validate against the detected or mock topology.",
+            help="Optional stack/preset YAML to validate against the detected or mock topology.",
+        ),
+    ] = None,
+    current_partition: Annotated[
+        str | None,
+        typer.Option(
+            "--current-partition",
+            help="Simulate or override current host XCD partition (e.g. 'SPX+NPS1' or 'CPX+NPS4').",
         ),
     ] = None,
     json_output: Annotated[
@@ -654,7 +662,7 @@ def doctor_cmd(
         typer.Option("--json", help="Emit machine-readable JSON output to stdout."),
     ] = False,
 ) -> None:
-    """Audit AMD Instinct hardware partitions, NUMA/xGMI isolation, and runtime environment."""
+    """Audit AMD Instinct XCD partitions, NUMA/xGMI isolation, and runtime environment."""
     norm_mock: str | None = None
     if mock_topology is not None:
         norm_mock = mock_topology.strip().lower()
@@ -667,7 +675,11 @@ def doctor_cmd(
 
     try:
         stack_cfg = load_stack_config(stack) if stack is not None else None
-        report = run_doctor(mock_topology=norm_mock, stack_config=stack_cfg)
+        report = run_doctor(
+            mock_topology=norm_mock,
+            stack_config=stack_cfg,
+            current_partition=current_partition,
+        )
     except Exception as exc:
         err_console.print(f"[bold red]Doctor error:[/bold red] {exc}")
         raise typer.Exit(code=1) from exc

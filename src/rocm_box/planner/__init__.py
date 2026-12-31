@@ -6,6 +6,7 @@ from rocm_box.planner.schema import (
     BYTES_PER_GIB,
     DEC_GB_TO_GIB,
     AcceleratorSKU,
+    AIVMSpec,
     ComputePartitionMode,
     Diagnostic,
     Dual750BStackConfig,
@@ -13,6 +14,7 @@ from rocm_box.planner.schema import (
     EngramSpec,
     Fp8Format,
     GfxArch,
+    HypervisorStackConfig,
     IslandPlanResult,
     IslandSpec,
     IslandStatus,
@@ -27,6 +29,7 @@ from rocm_box.planner.schema import (
 )
 
 __all__ = [
+    "AIVMSpec",
     "BYTES_PER_GB_DEC",
     "BYTES_PER_GIB",
     "DEC_GB_TO_GIB",
@@ -38,6 +41,7 @@ __all__ = [
     "EngramSpec",
     "Fp8Format",
     "GfxArch",
+    "HypervisorStackConfig",
     "IslandPlanResult",
     "IslandSpec",
     "IslandStatus",

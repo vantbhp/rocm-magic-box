@@ -1,0 +1,113 @@
+# SPDX-License-Identifier: Apache-2.0
+# Single-GPU Multi-Tenant Showcase ("VMware for AI Inference"):
+# 1x AMD Instinct MI300X (192 GiB HBM3, gfx942 CDNA3) partitioned in CPX+NPS4
+# (8 logical XCD slices x 24.0 GiB/slice = hard MIG-equivalent isolation).
+# Co-hosts 3 mixed-quantization AI VMs simultaneously:
+#   - vm_llm_fp8:    4 XCD slices (96.0 GiB) -> Llama-3.3-70B-Instruct (FP8-FNUZ)
+#   - vm_embed_bf16: 1 XCD slice  (24.0 GiB) -> BGE-M3 Embedding (BF16)
+#   - vm_guard_fp8:  1 XCD slice  (24.0 GiB) -> Llama-Guard-3-8B Classifier (FP8-FNUZ)
+#   - Free burst capacity: 2 XCD slices (48.0 GiB) reserved for canary/routing VMs.
+
+stack_name: single_mi300x_cpx_multitenant
+sku: MI300X
+physical_gpus: 1
+partition:
+  compute_mode: CPX
+  memory_mode: NPS4
+isolation_mode: hard
+allow_software_mxfp4_fallback: false
+aiter_jit_root: /var/cache/aiter
+rccl_msccl_enable: false
+use_aiter_custom_ar: true
+hsa_no_scratch_reclaim: true
+gpu_max_hw_queues: 2
+
+vms:
+  - vm_id: vm_llm_fp8
+    name: Llama-3.3-70B-Instruct (FP8-FNUZ Primary LLM)
+    role: llm
+    slice_indices: [0, 1, 2, 3]
+    numa_node: 0
+    http_port: 30000
+    master_port: 29500
+    tp_size: 4
+    ep_size: 1
+    attention_backend: aiter
+    moe_runner_backend: aiter
+    page_size: 16
+    cuda_graph_max_bs: 64
+    runtime_overhead_gib_per_gpu: 1.5
+    hip_graph_workspace_gib_per_gpu: 1.0
+    activation_workspace_gib_per_gpu: 0.5
+    min_kv_headroom_gib: 8.0
+    require_native_quant: true
+    workload:
+      model_id: llama-3.3-70b-instruct-fp8-fnuz
+      hf_repo: meta-llama/Llama-3.3-70B-Instruct
+      checkpoint_provenance: domain_fp8_fnuz_cdna3
+      backbone_params_b: 70.6
+      weight_dtype: fp8_fnuz
+      fp8_format: fnuz_e4m3
+      kv_bytes_per_token: 327680.0
+      target_context_tokens: 32768
+      hidden_size: 8192
+      num_attention_heads: 64
+
+  - vm_id: vm_embed_bf16
+    name: BGE-M3 Multilingual Embedding (BF16)
+    role: embedding
+    slice_indices: [4]
+    numa_node: 0
+    http_port: 30001
+    master_port: 29501
+    tp_size: 1
+    ep_size: 1
+    attention_backend: aiter
+    moe_runner_backend: aiter
+    page_size: 16
+    cuda_graph_max_bs: 128
+    runtime_overhead_gib_per_gpu: 1.5
+    hip_graph_workspace_gib_per_gpu: 0.5
+    activation_workspace_gib_per_gpu: 1.0
+    min_kv_headroom_gib: 4.0
+    require_native_quant: true
+    workload:
+      model_id: bge-m3-bf16
+      hf_repo: BAAI/bge-m3
+      checkpoint_provenance: official_bf16
+      backbone_params_b: 0.568
+      weight_dtype: bf16
+      kv_bytes_per_token: 16384.0
+      target_context_tokens: 8192
+      hidden_size: 1024
+      num_attention_heads: 16
+
+  - vm_id: vm_guard_fp8
+    name: Llama-Guard-3-8B Policy Classifier (FP8-FNUZ)
+    role: guardrail
+    slice_indices: [5]
+    numa_node: 0
+    http_port: 30002
+    master_port: 29502
+    tp_size: 1
+    ep_size: 1
+    attention_backend: aiter
+    moe_runner_backend: aiter
+    page_size: 16
+    cuda_graph_max_bs: 64
+    runtime_overhead_gib_per_gpu: 1.5
+    hip_graph_workspace_gib_per_gpu: 1.0
+    activation_workspace_gib_per_gpu: 1.0
+    min_kv_headroom_gib: 4.0
+    require_native_quant: true
+    workload:
+      model_id: llama-guard-3-8b-fp8-fnuz
+      hf_repo: meta-llama/Llama-Guard-3-8B
+      checkpoint_provenance: domain_fp8_fnuz_cdna3
+      backbone_params_b: 8.0
+      weight_dtype: fp8_fnuz
+      fp8_format: fnuz_e4m3
+      kv_bytes_per_token: 131072.0
+      target_context_tokens: 16384
+      hidden_size: 4096
+      num_attention_heads: 32

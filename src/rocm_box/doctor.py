@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Host and topology preflight doctor for Dual-750B AMD Instinct nodes."""
+"""Host and XCD partition preflight doctor for AMD Instinct GPU Hypervisor nodes."""
 
 from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 from collections.abc import Mapping
 from pathlib import Path
@@ -26,6 +27,11 @@ _SHARED_JIT_DIRS: frozenset[str] = frozenset(
     {"/tmp", "/tmp/aiter", "/var/tmp/aiter", "/root/.aiter", "/var/cache/aiter"}
 )
 _TRUTHY_VALUES: frozenset[str] = frozenset({"1", "true", "yes", "on"})
+_FP8_DTYPES: frozenset[WeightDType] = frozenset(
+    {WeightDType.FP8, WeightDType.FP8_FNUZ, WeightDType.FP8_OCP, WeightDType.MXFP8}
+)
+_COMPUTE_PART_RE = re.compile(r"\b(SPX|DPX|QPX|CPX)\b", re.IGNORECASE)
+_MEMORY_PART_RE = re.compile(r"\b(NPS1|NPS2|NPS4)\b", re.IGNORECASE)
 
 
 class DoctorCheck(StrictModel):
@@ -48,7 +54,7 @@ class DoctorReport(StrictModel):
 
 
 def _parse_partition_env(raw: str) -> PartitionSpec | None:
-    """Parse a 'COMPUTE+MEMORY' string such as 'SPX+NPS1' into a PartitionSpec."""
+    """Parse a 'COMPUTE+MEMORY' string such as 'SPX+NPS1' or 'CPX+NPS4' into a PartitionSpec."""
     parts = [part.strip().upper() for part in raw.split("+") if part.strip()]
     if len(parts) != 2:
         return None
@@ -57,6 +63,26 @@ def _parse_partition_env(raw: str) -> PartitionSpec | None:
             compute_mode=ComputePartitionMode(parts[0]),
             memory_mode=MemoryPartitionMode(parts[1]),
         )
+    except ValueError:
+        return None
+
+
+def parse_partition_output(raw_text: str) -> PartitionSpec | None:
+    """Parse `amd-smi partition --current` or `rocm-smi` text/JSON output into PartitionSpec."""
+    if not raw_text.strip():
+        return None
+    comp_match = _COMPUTE_PART_RE.search(raw_text)
+    mem_match = _MEMORY_PART_RE.search(raw_text)
+    if comp_match is None:
+        return None
+    comp = ComputePartitionMode(comp_match.group(1).upper())
+    mem = (
+        MemoryPartitionMode(mem_match.group(1).upper())
+        if mem_match is not None
+        else MemoryPartitionMode.NPS1
+    )
+    try:
+        return PartitionSpec(compute_mode=comp, memory_mode=mem)
     except ValueError:
         return None
 
@@ -87,6 +113,32 @@ def _probe_live_sku_from_amd_smi() -> HardwareProfile | None:
     return None
 
 
+def _probe_live_partition_from_smi() -> tuple[PartitionSpec | None, str | None]:
+    """Query current compute/memory XCD partition via `amd-smi partition` or `rocm-smi`."""
+    commands: tuple[tuple[str, list[str]], ...] = (
+        ("amd-smi", ["amd-smi", "partition", "--current", "--json"]),
+        ("amd-smi", ["amd-smi", "partition", "--current"]),
+        ("rocm-smi", ["rocm-smi", "--showcomputepartition", "--showmemorypartition"]),
+    )
+    for tool_name, cmd in commands:
+        try:
+            proc = subprocess.run(
+                cmd,
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+        except (FileNotFoundError, OSError, subprocess.TimeoutExpired):
+            continue
+        if proc.returncode != 0 or not proc.stdout.strip():
+            continue
+        parsed = parse_partition_output(proc.stdout)
+        if parsed is not None:
+            return parsed, tool_name
+    return None, None
+
+
 def _check_partition_mode(
     *,
     mode: Literal["mock", "live"],
@@ -94,74 +146,147 @@ def _check_partition_mode(
     profile: HardwareProfile | None,
     stack_config: Dual750BStackConfig | None,
     env: Mapping[str, str],
+    current_partition_override: str | None = None,
 ) -> DoctorCheck:
-    """DOC-01: Verify SPX+NPS1 partition mode and SKU memory-mode compatibility."""
-    partition: PartitionSpec | None = None
+    """DOC-01: Verify XCD partition compatibility AND compare live/current host state vs YAML plan."""
+    desired_partition: PartitionSpec | None = None
     env_partition_raw = env.get("ROCM_BOX_PARTITION")
 
     if stack_config is not None:
-        partition = stack_config.partition
+        desired_partition = stack_config.partition
     elif env_partition_raw:
-        partition = _parse_partition_env(env_partition_raw)
-        if partition is None:
+        desired_partition = _parse_partition_env(env_partition_raw)
+        if desired_partition is None:
             return DoctorCheck(
                 check_id="DOC-01",
                 status="FAIL",
                 detail=f"Invalid ROCM_BOX_PARTITION value: {env_partition_raw!r}.",
-                remediation="Set ROCM_BOX_PARTITION=SPX+NPS1 (or configure valid PartitionSpec).",
+                remediation="Set ROCM_BOX_PARTITION=SPX+NPS1 or CPX+NPS4.",
             )
     elif mode == "mock":
-        partition = PartitionSpec(
+        desired_partition = PartitionSpec(
             compute_mode=ComputePartitionMode.SPX,
             memory_mode=MemoryPartitionMode.NPS1,
         )
 
-    if partition is None:
+    # Determine observed host XCD partition state (explicit override > env mock > live smi)
+    observed_partition: PartitionSpec | None = None
+    observed_source: str | None = None
+
+    raw_observed = current_partition_override or env.get("ROCM_BOX_MOCK_CURRENT_PARTITION")
+    if raw_observed is not None and raw_observed.strip() != "":
+        observed_partition = _parse_partition_env(raw_observed)
+        if observed_partition is None:
+            return DoctorCheck(
+                check_id="DOC-01",
+                status="FAIL",
+                detail=f"Invalid current partition override value: {raw_observed!r}.",
+                remediation="Pass format 'COMPUTE+MEMORY' such as 'SPX+NPS1' or 'CPX+NPS4'.",
+            )
+        observed_source = "override"
+    elif mode == "live" and kfd_present:
+        observed_partition, observed_source = _probe_live_partition_from_smi()
+
+    if desired_partition is None:
+        if observed_partition is not None:
+            return DoctorCheck(
+                check_id="DOC-01",
+                status="PASS",
+                detail=(
+                    f"Detected host XCD partition {observed_partition.compute_mode.value}+"
+                    f"{observed_partition.memory_mode.value} via {observed_source}."
+                ),
+            )
         if not kfd_present:
             return DoctorCheck(
                 check_id="DOC-01",
                 status="WARN",
-                detail="No live /dev/kfd or stack_config supplied; partition mode unverified.",
+                detail="No live /dev/kfd or stack_config supplied; XCD partition mode unverified.",
                 remediation=(
-                    "Pass --config or --mock-topology, or run on ROCm host: "
+                    "Pass --stack or --mock-topology, or run on ROCm host: "
                     "amd-smi partition --current"
                 ),
             )
         return DoctorCheck(
             check_id="DOC-01",
             status="WARN",
-            detail="Live ROCm host detected without stack_config; verify SPX+NPS1 via amd-smi.",
-            remediation="Run: amd-smi set-partition --compute SPX --memory NPS1",
+            detail="Live ROCm host detected without stack_config; verify XCD partition via amd-smi.",
+            remediation="Run: amd-smi partition --current",
         )
 
+    # Validate hardware SKU support for desired compute/memory partition
     if profile is not None:
-        if partition.compute_mode not in profile.supported_compute_modes:
+        if desired_partition.compute_mode not in profile.supported_compute_modes:
             return DoctorCheck(
                 check_id="DOC-01",
                 status="FAIL",
                 detail=(
-                    f"Compute partition {partition.compute_mode.value} is not supported on "
+                    f"Compute partition {desired_partition.compute_mode.value} is not supported on "
                     f"{profile.sku.value}."
                 ),
-                remediation="Run: amd-smi set-partition --compute SPX --memory NPS1",
+                remediation="Run: sudo amd-smi set --gpu all --compute-partition SPX",
             )
-        if partition.memory_mode not in profile.supported_memory_modes:
+        if desired_partition.memory_mode not in profile.supported_memory_modes:
             supported = ", ".join(m.value for m in profile.supported_memory_modes)
             return DoctorCheck(
                 check_id="DOC-01",
                 status="FAIL",
                 detail=(
-                    f"Memory partition {partition.memory_mode.value} is not supported on "
+                    f"Memory partition {desired_partition.memory_mode.value} is not supported on "
                     f"{profile.sku.value} (supported: {supported})."
                 ),
-                remediation="Run: amd-smi set-partition --compute SPX --memory NPS1",
+                remediation=(
+                    f"Select a supported memory mode ({supported}) for {profile.sku.value}."
+                ),
             )
 
+    # Detect host XCD partition drift vs YAML requirement (e.g. host in SPX while YAML demands CPX/QPX)
+    if observed_partition is not None and observed_partition != desired_partition:
+        gpu_sel = "0" if (stack_config is not None and stack_config.physical_gpus == 1) else "all"
+        stack_label = stack_config.stack_name if stack_config is not None else "target plan"
+        return DoctorCheck(
+            check_id="DOC-01",
+            status="FAIL",
+            detail=(
+                f"XCD partition mismatch: host GPU is currently "
+                f"{observed_partition.compute_mode.value}+{observed_partition.memory_mode.value} "
+                f"({observed_source}), but '{stack_label}' requires "
+                f"{desired_partition.compute_mode.value}+{desired_partition.memory_mode.value}."
+            ),
+            remediation=(
+                f"Quiesce GPU workloads and run: "
+                f"sudo amd-smi set --gpu {gpu_sel} --compute-partition "
+                f"{desired_partition.compute_mode.value} && "
+                f"sudo amd-smi set --gpu {gpu_sel} --memory-partition "
+                f"{desired_partition.memory_mode.value}"
+            ),
+        )
+
+    sku_label = profile.sku.value if profile is not None else "target node"
+    part_label = f"{desired_partition.compute_mode.value}+{desired_partition.memory_mode.value}"
+
+    # Single-GPU / multi-tenant partitioned configs validly expect CPX / QPX / DPX
+    is_multitenant = stack_config is not None and stack_config.physical_gpus == 1
+    if is_multitenant:
+        slice_info = (
+            f" ({profile.logical_devices_per_gpu(desired_partition.compute_mode)} slices x "
+            f"{profile.slice_hbm_gib(desired_partition.compute_mode):.1f} GiB)"
+            if profile is not None
+            else ""
+        )
+        return DoctorCheck(
+            check_id="DOC-01",
+            status="PASS",
+            detail=(
+                f"Single-GPU multi-tenant XCD partition {part_label} verified for "
+                f"{sku_label}{slice_info}."
+            ),
+        )
+
     if (
-        partition.compute_mode == ComputePartitionMode.SPX
-        and partition.memory_mode == MemoryPartitionMode.NPS1
+        desired_partition.compute_mode == ComputePartitionMode.SPX
+        and desired_partition.memory_mode == MemoryPartitionMode.NPS1
     ):
-        sku_label = profile.sku.value if profile is not None else "target node"
         return DoctorCheck(
             check_id="DOC-01",
             status="PASS",
@@ -172,14 +297,17 @@ def _check_partition_mode(
         check_id="DOC-01",
         status="WARN",
         detail=(
-            f"Partition mode {partition.compute_mode.value}+{partition.memory_mode.value} "
-            "is supported, but Dual-750B workloads require SPX+NPS1 for full per-GPU HBM visibility."
+            f"Partition mode {part_label} is supported, but 8-GPU Dual-750B workloads "
+            "recommend SPX+NPS1 for full per-GPU HBM visibility."
         ),
-        remediation="Run: amd-smi set-partition --compute SPX --memory NPS1",
+        remediation="Run: sudo amd-smi set --gpu all --compute-partition SPX && sudo amd-smi set --gpu all --memory-partition NPS1",
     )
 
 
-def _check_gpu_isolation(env: Mapping[str, str]) -> DoctorCheck:
+def _check_gpu_isolation(
+    env: Mapping[str, str],
+    stack_config: Dual750BStackConfig | None = None,
+) -> DoctorCheck:
     """DOC-02: Verify ROCR_VISIBLE_DEVICES == HIP_VISIBLE_DEVICES and CUDA_VISIBLE_DEVICES unset."""
     cuda_vis = env.get("CUDA_VISIBLE_DEVICES")
     if cuda_vis is not None and cuda_vis.strip() != "":
@@ -216,7 +344,7 @@ def _check_gpu_isolation(env: Mapping[str, str]) -> DoctorCheck:
             ),
             remediation=(
                 "Export identical values for ROCR_VISIBLE_DEVICES and HIP_VISIBLE_DEVICES "
-                "(e.g. '0,1,2,3' for Island A or '4,5,6,7' for Island B)."
+                "(e.g. '0,1,2,3' for Island A or '4' for a CPX slice VM)."
             ),
         )
 
@@ -233,10 +361,11 @@ def _check_gpu_isolation(env: Mapping[str, str]) -> DoctorCheck:
             ),
             remediation=(
                 "Align ROCR_VISIBLE_DEVICES and HIP_VISIBLE_DEVICES to the exact same "
-                "comma-separated GPU index list."
+                "comma-separated logical device index list."
             ),
         )
 
+    max_dev = stack_config.max_logical_devices if stack_config is not None else 8
     parsed_indices: list[int] = []
     for tok in rocr_tokens:
         try:
@@ -246,14 +375,14 @@ def _check_gpu_isolation(env: Mapping[str, str]) -> DoctorCheck:
                 check_id="DOC-02",
                 status="FAIL",
                 detail=f"Non-integer GPU index {tok!r} in ROCR_VISIBLE_DEVICES/HIP_VISIBLE_DEVICES.",
-                remediation="Use integer OAM GPU indices in 0..7 (e.g. '0,1,2,3').",
+                remediation=f"Use integer logical GPU indices in 0..{max_dev - 1}.",
             )
-        if not (0 <= idx < 8):
+        if not (0 <= idx < max_dev):
             return DoctorCheck(
                 check_id="DOC-02",
                 status="FAIL",
-                detail=f"GPU index {idx} is out of valid 8-GPU OAM range 0..7.",
-                remediation="Use valid GPU indices in 0..7.",
+                detail=f"GPU index {idx} is out of valid range 0..{max_dev - 1}.",
+                remediation=f"Use valid logical GPU indices in 0..{max_dev - 1}.",
             )
         parsed_indices.append(idx)
 
@@ -262,7 +391,7 @@ def _check_gpu_isolation(env: Mapping[str, str]) -> DoctorCheck:
             check_id="DOC-02",
             status="FAIL",
             detail=f"Duplicate GPU index detected in visibility mask: {rocr_raw!r}.",
-            remediation="Specify unique GPU indices per island.",
+            remediation="Specify unique GPU indices per VM/island.",
         )
 
     return DoctorCheck(
@@ -333,7 +462,7 @@ def _check_aiter_jit_dir(
     stack_config: Dual750BStackConfig | None,
     env: Mapping[str, str],
 ) -> DoctorCheck:
-    """DOC-04: Verify arch-keyed isolated AITER_JIT_DIR per island."""
+    """DOC-04: Verify arch-keyed isolated AITER_JIT_DIR per AI VM / island."""
     raw_dir = env.get("AITER_JIT_DIR")
     if raw_dir is not None and raw_dir.strip() != "":
         cleaned = raw_dir.strip().rstrip("/") or "/"
@@ -345,10 +474,10 @@ def _check_aiter_jit_dir(
                 status="FAIL",
                 detail=(
                     f"AITER_JIT_DIR={cleaned!r} uses a shared un-isolated cache root, risking "
-                    "cross-island build races and cross-arch kernel poisoning."
+                    "cross-VM build races and cross-arch kernel poisoning."
                 ),
                 remediation=(
-                    f"Export per-island arch-keyed path: "
+                    f"Export per-VM arch-keyed path: "
                     f"AITER_JIT_DIR=/var/cache/aiter/{gfx_arch}/island_a"
                 ),
             )
@@ -374,11 +503,10 @@ def _check_aiter_jit_dir(
                     status="WARN",
                     detail=(
                         f"AITER_JIT_DIR={cleaned!r} includes '{gfx_arch}' but does not include "
-                        "an island-specific suffix for multi-island isolation."
+                        "a VM/island-specific suffix for multi-tenant isolation."
                     ),
                     remediation=(
-                        f"Use per-island directory such as /var/cache/aiter/{gfx_arch}/island_a "
-                        f"and /var/cache/aiter/{gfx_arch}/island_b."
+                        f"Use per-VM directory such as /var/cache/aiter/{gfx_arch}/<vm_id>."
                     ),
                 )
 
@@ -397,14 +525,14 @@ def _check_aiter_jit_dir(
                 detail=(
                     f"stack_config.aiter_jit_root={root!r} points to shared /tmp directory."
                 ),
-                remediation="Set aiter_jit_root to '/var/cache/aiter' (isolated per arch/island).",
+                remediation="Set aiter_jit_root to '/var/cache/aiter' (isolated per arch/VM).",
             )
         return DoctorCheck(
             check_id="DOC-04",
             status="PASS",
             detail=(
-                f"Stack planner isolates AITER_JIT_DIR per island under "
-                f"'{root}/{gfx_arch}/<island_id>'."
+                f"Stack planner isolates AITER_JIT_DIR per VM/island under "
+                f"'{root}/{gfx_arch}/<vm_id>'."
             ),
         )
 
@@ -414,7 +542,7 @@ def _check_aiter_jit_dir(
             status="PASS",
             detail=(
                 f"Mock topology expects isolated arch-keyed AITER_JIT_DIR under "
-                f"'/var/cache/aiter/{gfx_arch}/<island_id>'."
+                f"'/var/cache/aiter/{gfx_arch}/<vm_id>'."
             ),
         )
 
@@ -422,7 +550,7 @@ def _check_aiter_jit_dir(
         check_id="DOC-04",
         status="WARN",
         detail="AITER_JIT_DIR is not set; default shared JIT cache risks concurrent build collisions.",
-        remediation="Export AITER_JIT_DIR=/var/cache/aiter/<gfx_arch>/<island_id> per island.",
+        remediation="Export AITER_JIT_DIR=/var/cache/aiter/<gfx_arch>/<vm_id> per VM.",
     )
 
 
@@ -438,7 +566,7 @@ def _check_fp8_contract(
             check_id="DOC-05",
             status="WARN",
             detail="Cannot verify FP8 format contract without identified GPU SKU/architecture.",
-            remediation="Specify --mock-topology or --config to validate gfx942 vs gfx950 FP8 contract.",
+            remediation="Specify --mock-topology or --stack to validate gfx942 vs gfx950 FP8 contract.",
         )
 
     expected = profile.native_fp8_format
@@ -452,9 +580,8 @@ def _check_fp8_contract(
     if stack_config is not None:
         for island in stack_config.islands:
             workload = island.workload
-            uses_fp8 = workload.weight_dtype in (WeightDType.FP8, WeightDType.MXFP8) or (
-                workload.engram is not None
-                and workload.engram.dtype in (WeightDType.FP8, WeightDType.MXFP8)
+            uses_fp8 = workload.weight_dtype in _FP8_DTYPES or (
+                workload.engram is not None and workload.engram.dtype in _FP8_DTYPES
             )
             if uses_fp8 and workload.fp8_format != expected:
                 mismatches.append(
@@ -608,7 +735,7 @@ def _check_aiter_attention_preconditions(
             check_id="DOC-07",
             status="WARN",
             detail=(
-                "Island(s) configured with triton attention backend instead of aiter: "
+                "VM/Island(s) configured with triton attention backend instead of aiter: "
                 + ", ".join(triton_islands)
                 + "."
             ),
@@ -619,7 +746,7 @@ def _check_aiter_attention_preconditions(
         check_id="DOC-07",
         status="PASS",
         detail=(
-            f"All {len(stack_config.islands)} island(s) satisfy AITER attention preconditions "
+            f"All {len(stack_config.islands)} VM/island(s) satisfy AITER attention preconditions "
             "(page_size in {1, 16}, heads_per_gpu % 16 == 0)."
         ),
     )
@@ -702,8 +829,9 @@ def run_doctor(
     mock_topology: str | None = None,
     stack_config: Dual750BStackConfig | None = None,
     env: Mapping[str, str] | None = None,
+    current_partition: str | None = None,
 ) -> DoctorReport:
-    """Run all 8 Dual-750B preflight checks in deterministic mock mode or live host mode."""
+    """Run all 8 AMD Instinct GPU Hypervisor preflight checks in mock or live host mode."""
     checks: list[DoctorCheck] = []
     profile: HardwareProfile | None = None
     kfd_present = False
@@ -755,8 +883,9 @@ def run_doctor(
                 profile=profile,
                 stack_config=stack_config,
                 env=effective_env,
+                current_partition_override=current_partition,
             ),
-            _check_gpu_isolation(effective_env),
+            _check_gpu_isolation(effective_env, stack_config=stack_config),
             _check_numa_balancing(mode=mode, env=effective_env),
             _check_aiter_jit_dir(
                 mode=mode,

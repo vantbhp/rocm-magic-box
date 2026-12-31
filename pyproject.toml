@@ -5,8 +5,8 @@ build-backend = "hatchling.build"
 
 [project]
 name = "rocm-magic-box"
-version = "0.1.0"
-description = "Dual-750B XCD Topology Planner, Surgical SGLang/AITER Patch Kit & Offline Gate-1 Verifier for AMD Instinct (gfx942 / gfx950)"
+version = "0.1.1"
+description = "VMware for AI Inference — GPU Hypervisor for Mixed-Quantization Multi-Model Serving on AMD Instinct (gfx942 / gfx950)"
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.11,<3.14"

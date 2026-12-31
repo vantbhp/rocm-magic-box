@@ -50,10 +50,12 @@ class CsvAuditReport(StrictModel):
 def _normalize_dtype_family(dtype: str) -> str:
     """Normalize AITER and planner dtype strings into canonical families."""
     raw = dtype.strip().lower()
-    if raw in {"mxfp4", "int4", "fp4", "fp4_e2m1", "a4w4"}:
+    if raw in {"mxfp4", "int4", "fp4", "fp4_e2m1", "a4w4", "awq"}:
         return "mxfp4"
     if raw in {
         "fp8",
+        "fp8_fnuz",
+        "fp8_ocp",
         "mxfp8",
         "fp8_e4m3",
         "ocp_e4m3",

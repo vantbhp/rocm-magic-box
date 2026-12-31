@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 
 SPDX_TOKEN = "SPDX-License-Identifier: Apache-2.0"
-TARGET_DIRS: tuple[str, ...] = ("src", "tests", "scripts", "kernels", "configs")
+TARGET_DIRS: tuple[str, ...] = ("src", "tests", "scripts", "kernels", "configs", "presets")
 TARGET_EXTENSIONS: frozenset[str] = frozenset(
     {".py", ".sh", ".hip", ".hpp", ".cpp", ".yaml", ".yml"}
 )

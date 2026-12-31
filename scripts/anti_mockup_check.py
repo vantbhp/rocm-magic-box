@@ -45,7 +45,7 @@ TEXT_EXTENSIONS: frozenset[str] = frozenset(
     }
 )
 
-SCAN_DIRS_PLACEHOLDERS: tuple[str, ...] = ("src", "tests", "scripts", "kernels", "docs")
+SCAN_DIRS_PLACEHOLDERS: tuple[str, ...] = ("src", "tests", "scripts", "kernels", "presets", "docs")
 SCAN_FILES_PLACEHOLDERS: tuple[str, ...] = ("README.md",)
 
 SCAN_DIRS_ALL_TEXT: tuple[str, ...] = (
@@ -54,6 +54,7 @@ SCAN_DIRS_ALL_TEXT: tuple[str, ...] = (
     "scripts",
     "kernels",
     "configs",
+    "presets",
     "docs",
 )
 SCAN_FILES_ALL_TEXT: tuple[str, ...] = ("README.md",)
