@@ -113,15 +113,15 @@ payload = {
 Path(out_path).write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
 PY
 
-python3 -m pip install --no-deps --no-build-isolation -e .
+python3 -m pip install --no-deps --no-build-isolation .
 pip_rc=$?
 if [ "${pip_rc}" -ne 0 ]; then
     stage0_rc="${pip_rc}"
-    stage0_detail="Editable pip install failed (rc=${pip_rc})"
+    stage0_detail="Offline package pip install failed (rc=${pip_rc})"
 fi
 
 t1="$(now_sec)"
-record_stage "stage_0" "Provenance & Editable Install" "${stage0_rc}" "$(elapsed_sec "${t0}" "${t1}")" "${stage0_detail}"
+record_stage "stage_0" "Provenance & Package Install" "${stage0_rc}" "$(elapsed_sec "${t0}" "${t1}")" "${stage0_detail}"
 
 # ------------------------------------------------------------------
 # Stage 1: Cross-Compile HIP Kernels -> .hsaco, .notes.txt, .asm
